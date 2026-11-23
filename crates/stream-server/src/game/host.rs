@@ -144,16 +144,28 @@ impl GameHost {
             guard.child = None;
         }
 
-        let saves = self.spec.saves_path(&self.paths);
+        // 每次启动都重读实例文件：云游戏会话代理会在 prepare 里刚写一份新的
+        // （每会话的 player / saves_dir / game_args），而本进程启动时缓存的那份
+        // 早就不再代表当前会话了。旧行为固定用启动时的实例，结果是所有会话都用
+        // 同一个 CloudPlayer 名字、存档也全部落回 saves/default。
+        let spec = match InstanceSpec::load(&self.paths, &self.id) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                log::warn!("game: 实例重读失败，沿用进程启动时的那份：{err}");
+                self.spec.clone()
+            }
+        };
+
+        let saves = spec.saves_path(&self.paths);
         std::fs::create_dir_all(&saves)
             .map_err(|e| format!("建存档目录失败 {}：{e}", saves.display()))?;
         std::fs::create_dir_all(self.paths.runtime())
             .map_err(|e| format!("建 runtime 目录失败：{e}"))?;
 
-        let plan = self.spec.plan(cfg, &self.paths)?;
+        let plan = spec.plan(cfg, &self.paths)?;
         // 窗口形态先写进 options.txt。失败只警告：windowed 模式下缺这个文件
         // 游戏照样能起，把它变成"起不来"是过度反应。
-        if let Err(err) = self.spec.write_options(cfg, &self.paths) {
+        if let Err(err) = spec.write_options(cfg, &self.paths) {
             log::warn!("game: options.txt 未更新（继续启动）：{err}");
         }
         let _ = std::fs::write(self.paths.runtime().join("cmdline.txt"), plan.render());
