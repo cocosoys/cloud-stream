@@ -31,13 +31,18 @@ app = 'webrtc'
 # 全新环境第一次打开就能出画面；webrtc 的 NACK/PLI/FEC 更好，但要求
 # 40000–40049 的 UDP 入站已在防火墙里放行。面板上随时能切。
 mode = 'websockets'
+# dist: 前端目录（相对 exe 所在目录或绝对路径）。仓库里这份由
+# res/runtime-pkg/selkies-web.zip 铺开，详见 docs/runtime-assets.md。
+dist = 'selkies-web'
 
 # ---------- 画面 ----------
 width = 1920
 height = 1080
 # fps: 编码是 CPU 干的。核显/虚拟机宿主上 15–30 更稳，实体机 60。
+# 模板写 60 是"实体机默认"；VMware 虚拟显卡的站点（如 192.168.59.128）实际用 30，
+# 这是<b>站点差异</b>，不是模板错了 —— 换机器时按硬件改这一行。
 fps = 60
-# bitrate: 单位 kbps。1080p60 用 2500–4000。
+# bitrate: 单位 kbps。1080p60 用 2500–4000；1080p30 用 2000–3000。
 bitrate = 2500
 # repeat_every: 静止画面每 N 拍重发一帧。1 = 保持完整节奏。
 repeat_every = 1
@@ -98,6 +103,8 @@ policy = 'auto'
 #
 # 明文存放：这份文件别提交到公开仓库。改完要重启任务才生效。
 # 工具箱（stream-setting.exe）的配置表单里有一格，那里改更不容易写错。
+# 与 WebGame 的关系：受控端只认这一把令牌；插件入口页/会话端点用的是同一把
+# （cloud-clients.yml 里每台机器的 cloud-key）。两边不一致 = 页面能开、机器显示离线。
 # auth_token = 'x'
 # 多租户才需要，格式 "租户:角色:令牌"，整体替换而不是追加。
 auth_grants = []
@@ -106,3 +113,44 @@ auth_grants = []
 # VMware SVGA 3D 这类没有 HDR 桌面的宿主上设 true：省掉每次启动必然失败的那
 # 一次 HDR 采集尝试。真实 HDR 显示器上设 false。
 no_hdr = true
+
+# ---------- 日志 ----------
+# 相对 exe 目录或绝对路径；目录不存在时服务自己建。
+log = 'logs\stream-server.log'
+
+# ---------- TLS ----------
+# 受控端自己的 HTTPS 证书（端点就是上面的 port）。不写 = 明文 http，
+# 浏览器会因混合内容/不安全来源拒掉 WebSocket。站点证书路径跟着目录走，
+# 所以这里是<b>站点值</b>，不进仓库的是 pem 文件本身。
+tls_cert = 'C:\cloud-stream\cert.pem'
+tls_key = 'C:\cloud-stream\key.pem'
+# 也可以写成相对路径：tls_cert = 'cert.pem'
+
+# ---------- 向 WebGame 上报（可选） ----------
+# 打开后：启动完成 / 每次心跳都会 POST 到 mc_report_url，让插件知道"我在线、版本多少"。
+# 不上报也能被插件的探针发现（插件会轮询 /health），但"版本/延迟"这类字段只有上报才有。
+# 键用空串 = 用命令行 --mc-report-key；两者都没有时退回 config 里的 auth_token。
+mc_report = true
+mc_report_url = 'http://192.168.59.129:25574/api/plugins/WebGame/cloud/report'
+mc_report_key = ''
+# 云机有多张网卡时，强制指定上报里的 ip（空 = 按连接来源自动取）
+mc_report_ip = ''
+
+# ---------- 游戏托管 ----------
+# game = true 才启用 /api/control/game/*（WebGame 插件就是靠这几个接口起停 JVM）。
+# game_instance 对应 games/<实例名>/，与插件 cloud-clients.yml 里的实例名一致。
+game = true
+game_instance = '1.12.2'
+game_root = 'C:\cloud-stream\games'
+# 开机自启游戏（一般 false：由插件按会话起，避免一台机器上永远跑着一个没人玩的客户端）
+game_autostart = false
+
+# ---------- Kiosk（锁桌面） ----------
+# 有人连上时锁住本地键鼠与切屏，防止"玩家把云机当远程桌面用"。
+# kiosk_password 是 sha256i:<迭代>:<salt>:<hash>，由 stream-setting.exe 生成；
+# 它随站点/机器不同，模板不写。
+kiosk = true
+kiosk_autolock = true
+kiosk_policy = true
+kiosk_hook = true
+# kiosk_password = 'sha256i:10000:...'

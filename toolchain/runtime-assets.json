@@ -1,0 +1,43 @@
+{
+  "$comment": [
+    "cloud-stream 被控端运行件清单（仓库侧的事实来源）。",
+    "verify-runtime-assets.ps1 -Root <部署目录> 用它核对一台机器能否真的串流。",
+    "只钉「发行产物」的哈希（selkies 前端 bundle、agent 源码），不钉 stream-server.exe：",
+    "那个是本仓库自己编译的，每次构建哈希都会变，钉死等于每次构建后校验必红。",
+    "config.toml 只查键是否齐全，不查值：fps / 令牌 / TLS 路径本来就按机器不同。"
+  ],
+  "rootHint": "C:\\cloud-stream",
+  "required": [
+    { "path": "stream-server.exe", "minBytes": 15000000, "note": "本仓库构建产物；大小下限只为发现被 0 字节/占位文件替换" },
+    { "path": "config.toml", "minBytes": 150, "note": "站点配置，键集合见 configKeys" },
+    { "path": "cert.pem", "minBytes": 500 },
+    { "path": "key.pem", "minBytes": 1000 },
+    { "path": "selkies-web/index.html", "sha256": "AD3F6058EEB4DF8A4AE99B12074DEBF5845C6ED52CE8DB3CEF1C53EB8E9EB698", "minBytes": 400 },
+    { "path": "selkies-web/assets/selkies-core-*.js", "sha256": "0E013A87CD07AA10949D4EB0CB83D61DC293F289C5A4C0B5873026FFD7B5C70F", "minBytes": 500000 },
+    { "path": "selkies-web/assets/index-*.js", "minBytes": 700000 },
+    { "path": "selkies-web/assets/index-*.css", "minBytes": 40000 },
+    { "path": "selkies-web/codecs/libopus-wasm/libopus.generated.js", "sha256": "1F76829582C5BD882C323A5E9427F3E905FBDA22EF328736C07E3A9A155F4250", "minBytes": 300000 },
+    { "path": "selkies-web/jsdb/**/*.json", "minCount": 200, "note": "键鼠映射库；缺了不影响开机，但手柄/输入映射会退化" },
+    { "path": "tools/agent/cloud-session-agent.exe", "minBytes": 15000 },
+    { "path": "tools/cloud-session-agent.cs", "sha256": "86C25D9F32FCB723EB077D9BC30076E297E02FE84A6B217E297BA162CF83740B", "note": "部署目录里这份源码必须与仓库 tools/cloud-session-agent.cs 完全一致" },
+    { "path": "tools/jdk8/bin/javaw.exe", "minBytes": 1000, "note": "MC 客户端运行用的 JRE；agent 的 --java 可覆盖" },
+    { "path": "games", "type": "dir" },
+    { "path": "logs", "type": "dir" }
+  ],
+  "configKeys": [
+    "host", "port", "app", "mode", "dist", "width", "height", "fps", "bitrate", "keyframe_secs",
+    "policy",
+    "mc_report", "mc_report_url",
+    "log", "tls_cert", "tls_key",
+    "game", "game_instance", "game_root", "game_autostart",
+    "kiosk", "kiosk_autolock", "kiosk_policy", "kiosk_hook"
+  ],
+  "bundles": [
+    {
+      "path": "res/runtime-pkg/selkies-web.zip",
+      "sha256": "DCCA984E9D44A31788D224C713567ED1C4942DD1C50F0F127FE690998C594F85",
+      "extractTo": "selkies-web",
+      "note": "selkies 前端发行包（3.8 MB → 解包 1.26 MB zip 压缩后）。仓库里只存这一个 zip，不再散落 1996 个 jsdb 文件；install-runtime-assets.ps1 校验哈希后解包。"
+    }
+  ]
+}
