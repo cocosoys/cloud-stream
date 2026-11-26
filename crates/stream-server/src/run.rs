@@ -192,6 +192,17 @@ fn build(extra: &[String]) -> Result<Vec<String>, String> {
         );
     }
 
+    // 通用安装包不再带任何机器的证书。首次启动/换 IP 后在这里生成本机唯一证书；
+    // 已有证书 SAN 覆盖当前上报地址时原样保留，避免每次启动都换身份。
+    let file_cfg = crate::configfile::load(&config).ok();
+    let report_url = file_cfg.as_ref().and_then(|f| f.mc_report_url.as_deref());
+    let report_ip = file_cfg.as_ref().and_then(|f| f.mc_report_ip.as_deref());
+    match crate::tls::ensure_cert(&dir, report_url, report_ip) {
+        Ok(Some(msg)) => note(&dir, &msg),
+        Ok(None) => {}
+        Err(err) => note(&dir, &format!("本机证书不可用：{err}")),
+    }
+
     let mut out: Vec<String> = Vec::new();
     let mut push = |flag: &str, value: &str| {
         out.push(flag.to_owned());
@@ -226,9 +237,9 @@ fn build(extra: &[String]) -> Result<Vec<String>, String> {
     //
     // 这里只留一句状态：`watchdog.log` 是"服务没起来"时唯一能看到的东西，
     // "到底要不要口令"值得记一笔。判断顺序必须与 `Config::parse` 一致。
-    let auth_from_config = crate::configfile::load(&config)
-        .ok()
-        .and_then(|file| file.auth_token)
+    let auth_from_config = file_cfg
+        .as_ref()
+        .and_then(|file| file.auth_token.clone())
         .filter(|token| !token.is_empty());
     match auth_from_config.or_else(|| crate::configfile::read_legacy_token(&dir)) {
         Some(_) => note(&dir, "已设置访问口令 —— 浏览器要在地址后加 ?token="),

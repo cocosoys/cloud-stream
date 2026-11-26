@@ -59,6 +59,13 @@ use crate::sys::{
 /// 看门狗任务名。与 `install.cmd` / `uninstall.cmd` / 文档里的名字必须一致 ——
 /// 三处都靠这个名字找到同一台机器上的同一个任务。
 pub const TASK_NAME: &str = "MCStreamSrv";
+/// 云游戏会话代理任务名。和推流服务分开：agent 只负责会话工作区与客户端包，
+/// 崩了不该把推流一起拖下去，反过来也一样。
+pub const TASK_AGENT_NAME: &str = "MCStreamAgent";
+/// agent 的 HTTP 端口；WebGame 的“下发更新”打这个口。
+pub const AGENT_PORT: u16 = 8090;
+const AGENT_EXE_REL: &str = "tools/agent/cloud-session-agent.exe";
+
 
 /// 防火墙规则名。前三条沿用 `open-inbound.cmd` 的拼写：老机器上已经存在的规则
 /// 会被先删后建，名字不同就会留下一堆"看起来有、实际重复"的残骸。
@@ -206,7 +213,14 @@ pub fn print_task_xml(args: &[String]) -> i32 {
     let account = sys::current_account().unwrap_or_else(|| r"DOMAIN\user".to_owned());
     print!(
         "{}",
-        task_xml(&root.join("stream-server.exe"), &root, &account, &boundary())
+        task_xml(
+            &root.join("stream-server.exe"),
+            &root,
+            &account,
+            &boundary(),
+            "--run",
+            "cloud-stream 推流服务（每分钟检查一次，进程没了就拉起来）",
+        )
     );
     0
 }
@@ -447,7 +461,15 @@ fn finish(opts: &Opts) -> i32 {
         .clone()
         .filter(|a| !a.trim().is_empty())
         .or_else(sys::install_account);
-    if let Err(err) = register_task(&target, &exe, account.as_deref(), &opts.task) {
+    if let Err(err) = register_task(
+        &target,
+        &exe,
+        account.as_deref(),
+        &opts.task,
+        "--run",
+        "--run",
+        "cloud-stream 推流服务（每分钟检查一次，进程没了就拉起来）",
+    ) {
         report.note(&format!("  [fail] {err}"));
         report.end("FAIL (task)");
         dialog(
@@ -503,6 +525,50 @@ fn finish(opts: &Opts) -> i32 {
         return 7;
     }
     report.note(&format!("  [ok] {}/api/status 所在端口已应答", eff.port));
+
+    // 会话代理是安装包的一部分，不再是“另外拷一个 exe”。它必须跑在同一个登录
+    // 用户下：工作区、Java、游戏进程都要在桌面会话里，SYSTEM 会看到空桌面。
+    // 配置只传 --config，token 由 agent 自己从 stream-config.toml 读，安装器
+    // 不再写死任何一台机器的 cloud-key。
+    report.note("[4/5] 云游戏会话代理");
+    let agent = target.join(AGENT_EXE_REL);
+    if !agent.exists() {
+        report.note(&format!(
+            "  [warn] 包内没有 {}，跳过 agent 任务（旧安装包？）",
+            agent.display()
+        ));
+    } else {
+        let cfg = target.join("stream-config.toml");
+        open_agent_inbound(account.as_deref(), &report);
+        let args = format!("--config=\"{}\"", cfg.display());
+        match register_task(
+            &target,
+            &agent,
+            account.as_deref(),
+            TASK_AGENT_NAME,
+            &args,
+            "--config",
+            "cloud-stream 云游戏会话代理（每分钟检查一次，进程没了就拉起来）",
+        ) {
+            Err(err) => {
+                // 推流已经可用，agent 失败不该把整个安装打成 FAIL；但要在结论里
+                // 留清楚，否则“包下发不了”会被误判成 WebGame 的 bug。
+                report.note(&format!("  [fail] agent 任务注册失败：{err}"));
+            }
+            Ok(()) => {
+                report.note("  [ok] agent 任务已注册并回读校验（--config / InteractiveToken）");
+                start_task(TASK_AGENT_NAME, &report);
+                if wait_port(AGENT_PORT, &report, 15) {
+                    report.note(&format!("  [ok] agent {AGENT_PORT} 已应答"));
+                } else {
+                    report.note(&format!(
+                        "  [warn] agent {AGENT_PORT} 未应答；看 {}",
+                        target.join("logs").join("agent.log").display()
+                    ));
+                }
+            }
+        }
+    }
 
     // 上一轮"改名让路"留下的旧 exe，到这里才删得掉（进程已经换过一茬）。
     // 不删的后果是每台就地升级过的机器都多躺一个 20 MB 的 `*.old`，而且没有
@@ -783,9 +849,31 @@ fn open_inbound(exe: &Path, eff: &Effective, report: &Report) -> bool {
     ok
 }
 
-// ---------------------------------------------------------------------------
-// 计划任务
-// ---------------------------------------------------------------------------
+/// agent 的入站与 HTTP URL ACL。
+///
+/// `HttpListener("http://+:8090/")` 在非管理员进程里会被 HTTP.sys 拒绝，症状是
+/// 进程在跑、8090 却连不上。任务用 LeastPrivilege 跑在登录用户下，所以必须给
+/// 这个用户单独留一条 urlacl；只开防火墙不够。
+fn open_agent_inbound(account: Option<&str>, report: &Report) {
+    let name = format!("cloud-stream agent {AGENT_PORT}");
+    let _ = netsh(&format!("advfirewall firewall delete rule name=\"{name}\""));
+    if let Err(err) = netsh(&format!(
+        "advfirewall firewall add rule name=\"{name}\" dir=in action=allow protocol=TCP localport={AGENT_PORT} profile=any"
+    )) {
+        report.note(&format!("  [warn] agent 防火墙规则没建上：{err}"));
+    }
+    let url = format!("http://+:{AGENT_PORT}/");
+    let _ = netsh(&format!("http delete urlacl url={url}"));
+    match account.filter(|a| !a.trim().is_empty()) {
+        Some(user) => {
+            if let Err(err) = netsh(&format!("http add urlacl url={url} user={user}")) {
+                report.note(&format!("  [warn] agent URL ACL 没建上（{user}）：{err}"));
+            }
+        }
+        None => report.note("  [warn] 不知道安装账户，agent URL ACL 未设置"),
+    }
+}
+
 
 /// 任务 XML（Task Scheduler 1.2）。
 ///
@@ -799,15 +887,17 @@ fn open_inbound(exe: &Path, eff: &Effective, report: &Report) -> bool {
 ///   全部机制就在这一行：活着的实例挡住新实例，死掉之后下一次触发把它拉回来。
 /// * `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>` —— 不限时。`schtasks`
 ///   对重复任务的默认上限是 72 小时，会悄悄杀掉一个已经跑了三天的服务。
-fn task_xml(exe: &Path, root: &Path, account: &str, boundary: &str) -> String {
+fn task_xml(exe: &Path, root: &Path, account: &str, boundary: &str, args: &str, description: &str) -> String {
     let exe = xml_escape(&exe.to_string_lossy());
     let root = xml_escape(&root.to_string_lossy());
     let account = xml_escape(account);
+    let args = xml_escape(args);
+    let description = xml_escape(description);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>cloud-stream 推流服务（每分钟检查一次，进程没了就拉起来）</Description>
+    <Description>{description}</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -843,7 +933,7 @@ fn task_xml(exe: &Path, root: &Path, account: &str, boundary: &str) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>{exe}</Command>
-      <Arguments>--run</Arguments>
+      <Arguments>{args}</Arguments>
       <WorkingDirectory>{root}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -899,11 +989,14 @@ fn register_task(
     exe: &Path,
     account: Option<&str>,
     task: &str,
+    args: &str,
+    marker: &str,
+    description: &str,
 ) -> Result<(), String> {
     let account = account.ok_or(
         "拿不到要注册给哪个账户（%USERNAME% 是空的），没法保证任务落在桌面会话里",
     )?;
-    let xml = task_xml(exe, root, account, &boundary());
+    let xml = task_xml(exe, root, account, &boundary(), args, description);
     let file = std::env::temp_dir().join(format!("cloud-stream-task-{}.xml", std::process::id()));
     // schtasks 的导出就是 UTF-16，导入同样接受它。写成 UTF-8 而声明写 UTF-16
     // 会被拒（"XML 无效"），而声明写成 UTF-8 又得赌 schtasks 有没有按声明读 ——
@@ -949,9 +1042,9 @@ fn register_task(
         }
         Err(err) => return Err(format!("任务已经创建，但回读时出错：{err}")),
     };
-    if !dump.contains("--run") {
+    if !dump.contains(marker) {
         return Err(format!(
-            "任务建好了，但动作里没有 --run。用这条命令看一眼：\n\
+            "任务建好了，但动作里没有 {marker}。用这条命令看一眼：\n\
              schtasks /Query /TN {task} /XML"
         ));
     }

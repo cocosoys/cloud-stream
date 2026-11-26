@@ -61,27 +61,68 @@ pub fn spawn(cfg: &Config) {
     let name = host_name();
     // 配了证书就告诉服务端"我这边是 https"：ERP 的入口地址和心跳探针都据此选协议。
     let tls = cfg.tls_cert.is_some() && cfg.tls_key.is_some();
+    // 只发公钥证书和 DER 指纹，私钥永远不离开本机。WebGame 用这个指纹做按设备 pin。
+    let cert = if tls { cert_info(cfg) } else { None };
 
     let spawned = std::thread::Builder::new()
         .name("mc-report".to_owned())
-        .spawn(move || run(&url, &key, &name, &ip, port, &version, tls));
+        .spawn(move || run(&url, &key, &name, &ip, port, &version, tls, cert));
     if let Err(err) = spawned {
         log::warn!("启动上报线程起不来：{err}");
     }
 }
 
-fn run(url: &str, key: &str, name: &str, ip: &str, port: u16, version: &str, tls: bool) {
+struct CertReport {
+    sha256: String,
+    pem: String,
+}
+
+fn cert_info(cfg: &Config) -> Option<CertReport> {
+    let path = cfg.tls_cert.as_ref()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let leaf = crate::tls::leaf_pem(&text)?;
+    let sha256 = crate::tls::cert_fingerprint(&leaf)?;
+    Some(CertReport { sha256, pem: leaf })
+}
+
+/// 从上报 endpoint 取 `scheme://host[:port]`。例：
+/// `http://192.168.59.129:25574/api/plugins/...` → `http://192.168.59.129:25574`
+fn url_base(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return String::new();
+    };
+    let rest_start = scheme_end + 3;
+    let rest = &url[rest_start..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    format!("{}://{}", &url[..scheme_end], &rest[..host_end])
+}
+
+fn run(
+    url: &str,    key: &str,
+    name: &str,
+    ip: &str,
+    port: u16,
+    version: &str,
+    tls: bool,
+    cert: Option<CertReport>,
+) {
     // 不带 mcVersion：那个字段在服务端是"这台机器承载的 Minecraft 版本"，
     // 由管理员填；客户端只知道自己的版本号，拿它去覆盖会把 ERP 的版本列写脏。
-    let body = serde_json::json!({
+    let mut value = serde_json::json!({
         "name": name,
         "ip": ip,
         "port": port,
         "version": version,
         "tls": tls,
         "client": "cloud-stream",
-    })
-    .to_string();
+        // WebGame 用这个基址拼客户端包下载 URL，不再需要全局 base-url。
+        "report_base": url_base(url),
+    });
+    if let Some(c) = cert {
+        value["cert_sha256"] = serde_json::Value::String(c.sha256);
+        value["cert_pem"] = serde_json::Value::String(c.pem);
+    }
+    let body = value.to_string();
 
     for attempt in 1..=RETRIES {
         match post_json(url, key, &body) {
@@ -160,7 +201,7 @@ fn post_json(url: &str, key: &str, body: &str) -> Result<u16, String> {
 }
 
 /// 机器名：Windows 用 `COMPUTERNAME`，其余退回 `HOSTNAME`。
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "cloud-stream".to_owned())
@@ -175,7 +216,7 @@ fn host_name() -> String {
 /// 目标选**上报地址里的主机**（也就是 MC 服务器），不是 `127.0.0.1`：连回环地址
 /// 时系统必然选回环网卡，探出来永远是 `127.0.0.1` —— 那个地址报给 MC 之后既不能
 /// 代表这台机器，心跳也永远打不通。
-fn local_ipv4(url: &str) -> String {
+pub(crate) fn local_ipv4(url: &str) -> String {
     let fallback = "127.0.0.1".to_owned();
     let authority = match url.strip_prefix("http://").and_then(|rest| rest.split('/').next()) {
         Some(a) if !a.is_empty() => a,

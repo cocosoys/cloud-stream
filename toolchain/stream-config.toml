@@ -120,11 +120,11 @@ log = 'logs\stream-server.log'
 
 # ---------- TLS ----------
 # 受控端自己的 HTTPS 证书（端点就是上面的 port）。不写 = 明文 http，
-# 浏览器会因混合内容/不安全来源拒掉 WebSocket。站点证书路径跟着目录走，
-# 所以这里是<b>站点值</b>，不进仓库的是 pem 文件本身。
-tls_cert = 'C:\cloud-stream\cert.pem'
-tls_key = 'C:\cloud-stream\key.pem'
-# 也可以写成相对路径：tls_cert = 'cert.pem'
+# 浏览器会因混合内容/不安全来源拒掉 WebSocket。站点证书路径跟着目录走：
+# 相对路径按 exe 所在目录解析，不要写成构建机的绝对路径。
+tls_cert = 'cert.pem'
+tls_key = 'key.pem'
+# 也可以写绝对路径：tls_cert = 'D:\certs\cert.pem'
 
 # ---------- 向 WebGame 上报（可选） ----------
 # 打开后：启动完成 / 每次心跳都会 POST 到 mc_report_url，让插件知道"我在线、版本多少"。
@@ -138,10 +138,11 @@ mc_report_ip = ''
 
 # ---------- 游戏托管 ----------
 # game = true 才启用 /api/control/game/*（WebGame 插件就是靠这几个接口起停 JVM）。
-# game_instance 对应 games/<实例名>/，与插件 cloud-clients.yml 里的实例名一致。
+# game_instance 对应 <game_root>\instances\<实例名>.json，与插件 cloud-clients.yml 里的实例名一致。
 game = true
-game_instance = '1.12.2'
-game_root = 'C:\cloud-stream\games'
+game_instance = 'mc-1.12.2'
+# 相对路径按 exe 所在目录解析；空串 = exe 旁边的 games\。
+game_root = 'games'
 # 开机自启游戏（一般 false：由插件按会话起，避免一台机器上永远跑着一个没人玩的客户端）
 game_autostart = false
 

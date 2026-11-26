@@ -4009,6 +4009,7 @@ dependencies = [
  "httparse",
  "jpeg-encoder",
  "log",
+ "rcgen",
  "rustls-pki-types",
  "scrap",
  "serde 1.0.228",
@@ -4021,6 +4022,7 @@ dependencies = [
  "webrtc",
  "windows 0.52.0",
  "windows-sys 0.52.0",
+ "x509-parser",
 ]
 
 [[package]]

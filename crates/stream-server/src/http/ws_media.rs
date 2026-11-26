@@ -580,6 +580,11 @@ where
 {
     let (mut sink, mut source) = ws.split();
 
+    // kiosk 部署：画面一开就把被控端任务栏藏起来，最后一个观众离开时还原。
+    // 任务栏是 `WS_EX_TOPMOST`，游戏窗口再大也压不过它；不藏的话画面底部
+    // 永远有开始菜单和时钟。守卫跟着连接走，引用计数在模块里。
+    let _taskbar = cfg.kiosk.then(crate::platform::taskbar::TaskbarHide::acquire);
+
     // #110: 身份在第一条消息之前就要定下来 —— `AUTH_SUCCESS` 要报角色，而角色
     // 来自令牌。会话号要等登记之后才有，所以先带 `session: None`，登记完补上。
     let mut principal = crate::security::token::principal(peer, grant);

@@ -1,6 +1,6 @@
 # cloud-stream 被控端运行件（哪些进仓库、哪些跟着机器走）
 
-这份文档回答一个问题：**换一台云主机，要往 `C:\cloud-stream` 放什么，才能真的串出画面？**
+这份文档回答一个问题：**换一台云主机，要往安装目录（默认 `C:\Program Files\cloud-stream`）放什么，才能真的串出画面？**
 以前这个问题没有答案——组件散在云机工作区、selkies 前端只在某台机器的目录里、远端
 `config.toml` 与本仓库模板已经漂移（模板 `fps = 60`，线上 30）。现在拆成三类：
 
@@ -12,7 +12,7 @@
 
 ---
 
-## 1. 目录清单（部署根 `C:\cloud-stream`）
+## 1. 目录清单（部署根，默认 `C:\Program Files\cloud-stream`）
 
 | 路径 | 来源 | 说明 |
 | --- | --- | --- |
@@ -30,13 +30,13 @@
 
 ```powershell
 # 铺/恢复 selkies 前端（会校验 zip 哈希；已有目录先改名备份）
-pwsh -File toolchain\install-runtime-assets.ps1 -Root C:\cloud-stream -Force
+pwsh -File toolchain\install-runtime-assets.ps1 -Root 'C:\Program Files\cloud-stream' -Force
 
 # 编译会话代理（.NET Framework 4.x 的 csc，无第三方依赖）
 pwsh -File toolchain\build-cloud-session-agent.ps1
 
 # 核对一台机器"能不能跑"：存在性/大小/哈希/键集合/index.html 引用
-pwsh -File toolchain\verify-runtime-assets.ps1 -Root C:\cloud-stream
+pwsh -File toolchain\verify-runtime-assets.ps1 -Root 'C:\Program Files\cloud-stream'
 ```
 
 `verify-runtime-assets.ps1` 的退出码：0 = 全部通过，1 = 有 FAIL。它只打印
@@ -53,13 +53,13 @@ pwsh -File toolchain\verify-runtime-assets.ps1 -Root C:\cloud-stream
 ## 4. 配置模板与线上差异（必须知道的两处）
 
 `toolchain/stream-config.toml` 是**全键模板**（线上用到的每个键都在，含注释）。线上
-`C:\cloud-stream\config.toml` 与本模板的已知差异：
+`<安装目录>\stream-config.toml` 与本模板的已知差异：
 
 | 键 | 模板 | 线上（192.168.59.128，VMware 虚拟显卡） | 原因 |
 | --- | --- | --- | --- |
 | `fps` | `60` | `30` | 虚拟机 CPU 软编，60 帧只会掉帧并吃满核；实体机/独显用 60 |
 | `auth_token` | 注释掉（不写 = 不鉴权） | 已写入共享令牌 | 受控端必须与 WebGame 的 `cloud-key` 同值；模板不写死密钥 |
-| `tls_cert` / `tls_key` | 注释示例 | `C:\cloud-stream\cert.pem|key.pem` | 站点证书路径跟着目录走 |
+| `tls_cert` / `tls_key` | 相对路径 `cert.pem` / `key.pem` | 随安装目录解析 | 站点证书路径跟着 exe 目录走 |
 | `mc_report_url` | 注释示例 | `http://192.168.59.129:25574/api/plugins/WebGame/cloud/report` | 指向本服网关；换服要改 |
 | `log` | `logs\stream-server.log` | 同左 | — |
 

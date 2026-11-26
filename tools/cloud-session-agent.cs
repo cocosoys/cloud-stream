@@ -18,21 +18,112 @@ public static class CloudSessionAgent
     static string Port = "8090";
     static string CloudKey = "";
     static string StreamBase = "https://127.0.0.1:8080";
-    static string GamesRoot = @"C:\cloud-stream\games";
+    // 默认根按“含 stream-server.exe 的那一级目录”推导，兼容 agent 放在
+    // <root>\tools\agent 的安装布局；显式 --root= 仍然优先。
+    static string Root = FindInstallRoot();
+    static string GamesRoot = Path.Combine(Root, "games");
     static string ClientDirName = "1.12.2-Forge_14.23.5.2864";
-    static string JavaPath = @"C:\cloud-stream\tools\jdk8\bin\javaw.exe";
+    static string JavaPath = Path.Combine(Root, "tools", "jdk8", "bin", "javaw.exe");
+    static string InstanceId = "mc-1.12.2";
     static string Version = "1.12.2-Forge_14.23.5.2864";
     static string ServerHost = "192.168.59.129";
     static int ServerPort = 25574;
     static object Gate = new object();
     static string CurrentSession = "";
     static string Player = "";
-    // 会话号落盘：代理是 SYSTEM 计划任务，重启/升级后内存里的 CurrentSession 会丢，
-    // 而 WebGame 那边还认为会话在跑——落盘一行就能让双方重新对上（id|player）。
+    static string ConfigPath = "";
+    static string LogFile = "";
+    // 会话号落盘：代理重启/升级后内存里的 CurrentSession 会丢，而 WebGame 那边
+    // 还认为会话在跑——落盘一行就能让双方重新对上（id|player）。
     static string SessionFile { get { return Path.Combine(GamesRoot, "runtime", "session.txt"); } }
     static string ClientDir { get { return Path.Combine(GamesRoot, "clients", ClientDirName); } }
     static string ClientVersionFile { get { return Path.Combine(ClientDir, "cloud-client.version"); } }
     static string RuntimeDir { get { return Path.Combine(GamesRoot, "runtime"); } }
+
+    static void Say(string line)
+    {
+        try
+        {
+            Console.WriteLine(line);
+            if (LogFile.Length > 0)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(LogFile));
+                File.AppendAllText(LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + line + "\r\n", new UTF8Encoding(false));
+            }
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>
+    /// 读 stream-config.toml 的顶层键。只认本文件需要的几个，值支持单双引号。
+    /// 任何读失败都返回空字典，让 CLI 默认值继续生效；不把配置解析做成硬依赖。
+    /// </summary>
+    static Dictionary<string, string> ReadToml(string path)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return values;
+        foreach (var raw in File.ReadAllLines(path))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith("#")) continue;
+            int eq = line.IndexOf('=');
+            if (eq <= 0) continue;
+            string key = line.Substring(0, eq).Trim();
+            string val = line.Substring(eq + 1).Trim();
+            int hash = val.IndexOf('#');
+            if (hash >= 0) val = val.Substring(0, hash).Trim();
+            if (val.Length >= 2 && ((val[0] == '\'' && val[val.Length - 1] == '\'') ||
+                                    (val[0] == '"' && val[val.Length - 1] == '"')))
+                val = val.Substring(1, val.Length - 2);
+            values[key] = val;
+        }
+        return values;
+    }
+
+    static void LoadConfig(string path)
+    {
+        ConfigPath = path ?? "";
+        var cfg = ReadToml(ConfigPath);
+        string v;
+        if (cfg.TryGetValue("auth_token", out v) && !string.IsNullOrEmpty(v.Trim())) CloudKey = v.Trim();
+        if (cfg.TryGetValue("game_instance", out v) && !string.IsNullOrEmpty(v.Trim())) InstanceId = v.Trim();
+        if (cfg.TryGetValue("game_root", out v))
+        {
+            string g = v.Trim();
+            if (g.Length > 0) GamesRoot = Path.IsPathRooted(g) ? g : Path.Combine(Root, g);
+        }
+        int streamPort = 8080;
+        if (cfg.TryGetValue("port", out v)) int.TryParse(v.Trim(), out streamPort);
+        bool tls = cfg.ContainsKey("tls_cert") && cfg["tls_cert"].Trim().Length > 0
+                && cfg.ContainsKey("tls_key") && cfg["tls_key"].Trim().Length > 0;
+        StreamBase = (tls ? "https://127.0.0.1:" : "http://127.0.0.1:") + streamPort;
+        // mc_report_url 是 WebGame 的完整 endpoint；取它的 scheme/host/port 当游戏进服地址。
+        if (cfg.TryGetValue("mc_report_url", out v) && !string.IsNullOrEmpty(v.Trim()))
+        {
+            try
+            {
+                Uri u = new Uri(v.Trim());
+                ServerHost = u.Host;
+                ServerPort = u.IsDefaultPort ? (u.Scheme == "https" ? 443 : 80) : u.Port;
+            }
+            catch (Exception) { }
+        }
+    }
+
+    static string FindInstallRoot()
+    {
+        string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        string dir = baseDir;
+        for (int i = 0; i < 4 && !string.IsNullOrEmpty(dir); i++)
+        {
+            if (File.Exists(Path.Combine(dir, "stream-server.exe"))) return dir;
+            dir = Path.GetDirectoryName(dir);
+        }
+        // 兜底：agent 通常在 <root>\tools\agent，往上两级就是 root。
+        string up1 = Path.GetDirectoryName(baseDir);
+        string up2 = up1 == null ? null : Path.GetDirectoryName(up1);
+        return string.IsNullOrEmpty(up2) ? baseDir : up2;
+    }
 
     static void SaveSession(string id, string player)
     {
@@ -49,14 +140,37 @@ public static class CloudSessionAgent
     {
         ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | (SecurityProtocolType)3072;
+        string cliKey = "", cliRoot = "", cliJava = "", cliInstance = "", cliServerHost = "", cliTarget = "", cliVersion = "";
+        int cliServerPort = 0;
         foreach (var a in args)
         {
             if (a.StartsWith("--port=")) Port = a.Substring(7);
-            else if (a.StartsWith("--key=")) CloudKey = a.Substring(6);
-            else if (a.StartsWith("--root=")) GamesRoot = a.Substring(7);
-            else if (a.StartsWith("--java=")) JavaPath = a.Substring(7);
+            else if (a.StartsWith("--key=")) cliKey = a.Substring(6);
+            else if (a.StartsWith("--config=")) ConfigPath = a.Substring(9);
+            else if (a.StartsWith("--root=")) cliRoot = a.Substring(7);
+            else if (a.StartsWith("--java=")) cliJava = a.Substring(7);
+            else if (a.StartsWith("--instance=")) cliInstance = a.Substring(11);
+            else if (a.StartsWith("--target-dir=")) cliTarget = a.Substring(13);
+            else if (a.StartsWith("--version=")) cliVersion = a.Substring(10);
+            else if (a.StartsWith("--server-host=")) cliServerHost = a.Substring(14);
+            else if (a.StartsWith("--server-port=")) { int p; if (int.TryParse(a.Substring(14), out p)) cliServerPort = p; }
         }
-        if (CloudKey.Length == 0) CloudKey = "nWaLriAXchqFKE4RU9nknEQR5tViyc3G";
+        LoadConfig(ConfigPath);
+        // 命令行显式值优先于配置文件；安装器只传 --config，不再传密钥。
+        if (cliKey.Length > 0) CloudKey = cliKey;
+        if (cliRoot.Length > 0) GamesRoot = cliRoot;
+        if (cliJava.Length > 0) JavaPath = cliJava;
+        if (cliInstance.Length > 0) InstanceId = cliInstance;
+        if (cliTarget.Length > 0) ClientDirName = cliTarget;
+        if (cliVersion.Length > 0) Version = cliVersion;
+        if (cliServerHost.Length > 0) ServerHost = cliServerHost;
+        if (cliServerPort > 0) ServerPort = cliServerPort;
+        LogFile = Path.Combine(Root, "logs", "agent.log");
+        if (CloudKey.Trim().Length == 0)
+        {
+            Say("auth_token 为空：请先启动 stream-server 让它生成口令，或用 --key 指定与 WebGame cloud-key 相同的值。");
+            return 2;
+        }
 
         // 重启后恢复会话号（若游戏其实已经停了，后续 /session/end 会把它收尾）
         try
@@ -70,7 +184,7 @@ public static class CloudSessionAgent
             }
         }
         catch (Exception) { }
-        Console.WriteLine("cloud session restored: '" + CurrentSession + "' player='" + Player + "'");
+        Say("cloud session restored: '" + CurrentSession + "' player='" + Player + "'");
         // 启动扫一遍残留工作区：代理停机期间的会话目录没人收，留着白占空间
         try
         {
@@ -90,8 +204,8 @@ public static class CloudSessionAgent
         var listener = new HttpListener();
         listener.Prefixes.Add("http://+:" + Port + "/");
         try { listener.Start(); }
-        catch (Exception ex) { Console.WriteLine("listen failed: " + ex.Message); return 1; }
-        Console.WriteLine("cloud-session-agent listening on " + Port);
+        catch (Exception ex) { Say("listen failed: " + ex.Message); return 1; }
+        Say("cloud-session-agent listening on " + Port + " (config=" + (ConfigPath.Length == 0 ? "-" : ConfigPath) + ")");
 
         while (true)
         {
@@ -207,30 +321,47 @@ public static class CloudSessionAgent
         return "";
     }
 
-    // GET /client/verify[?version=期望版本]：只读比对，不下载、不改文件
+    static string ClientShaFile { get { return Path.Combine(ClientDir, "cloud-client.sha256"); } }
+
+    static string LocalSha()
+    {
+        try { if (File.Exists(ClientShaFile)) return File.ReadAllText(ClientShaFile).Trim(); }
+        catch (Exception) { }
+        return "";
+    }
+
+    // GET /client/verify[?version=期望版本&sha256=期望摘要]：只读比对，不下载、不改文件
     static void ClientVerify(HttpListenerContext ctx)
     {
         string want = ctx.Request.QueryString["version"];
+        string wantSha = ctx.Request.QueryString["sha256"];
         if (string.IsNullOrEmpty(want)) want = Field(Body(ctx.Request), "version");
+        if (string.IsNullOrEmpty(wantSha)) wantSha = Field(Body(ctx.Request), "sha256");
         string local = LocalVersion();
+        string localSha = LocalSha();
         bool match = string.IsNullOrEmpty(want) || (want == local);
+        if (match && !string.IsNullOrEmpty(wantSha) && wantSha != localSha) match = false;
         int files = 0;
         try { if (Directory.Exists(ClientDir)) files = Directory.GetFiles(ClientDir, "*", SearchOption.AllDirectories).Length; }
         catch (Exception) { }
         Respond(ctx, 200, "{\"ok\":true,\"version\":\"" + Escape(local) + "\",\"expected\":\"" + Escape(want ?? "")
-            + "\",\"match\":" + (match ? "true" : "false") + ",\"files\":" + files
+            + "\",\"sha256\":\"" + Escape(localSha) + "\",\"targetDir\":\"" + Escape(ClientDirName) + "\""
+            + ",\"match\":" + (match ? "true" : "false") + ",\"files\":" + files
             + ",\"busy\":" + (CurrentSession.Length > 0 ? "true" : "false") + "}");
     }
 
-    // POST /client/redeploy {url, sha256, version}：下载 → 校验 sha256 → 解包 → 换目录
+    // POST /client/redeploy {url, sha256, version, targetDir}：下载 → 校验 → 解包 → 换目录
     static void ClientRedeploy(HttpListenerContext ctx)
     {
         string body = Body(ctx.Request);
         string url = Field(body, "url");
         string sha = Field(body, "sha256");
         string version = Field(body, "version");
+        string targetDir = Field(body, "targetDir");
         if (url.Length == 0) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"url required\"}"); return; }
         if (version.Length == 0) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"version required\"}"); return; }
+        if (targetDir.Length > 0 && !Regex.IsMatch(targetDir, "^[A-Za-z0-9._-]{1,64}$"))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid targetDir\"}"); return; }
 
         lock (Gate)
         {
@@ -238,6 +369,8 @@ public static class CloudSessionAgent
             { Respond(ctx, 409, "{\"ok\":false,\"error\":\"busy\",\"session\":\"" + CurrentSession + "\"}"); return; }
             try
             {
+                if (targetDir.Length > 0) ClientDirName = targetDir;
+                if (version.Length > 0) Version = version;
                 int files = Redeploy(url, sha, version);
                 Respond(ctx, 200, "{\"ok\":true,\"version\":\"" + Escape(LocalVersion()) + "\",\"files\":" + files + "}");
             }
@@ -256,7 +389,7 @@ public static class CloudSessionAgent
         string stage = Path.Combine(RuntimeDir, "client-stage");
         string backup = ClientDir + ".bak";
 
-        Console.WriteLine("redeploy: downloading " + url);
+        Say("redeploy: downloading " + url);
         var wc = new WebClient();
         wc.Headers["X-Cloud-Key"] = CloudKey;
         wc.DownloadFile(url, zipPath);
@@ -280,6 +413,7 @@ public static class CloudSessionAgent
 
         int files = Directory.GetFiles(src, "*", SearchOption.AllDirectories).Length;
 
+        Directory.CreateDirectory(Path.GetDirectoryName(ClientDir));
         if (Directory.Exists(ClientDir))
         {
             if (Directory.Exists(backup)) DeleteTree(backup);
@@ -287,11 +421,12 @@ public static class CloudSessionAgent
         }
         Directory.Move(src, ClientDir);
         File.WriteAllText(ClientVersionFile, version, new UTF8Encoding(false));
+        try { File.WriteAllText(ClientShaFile, got, new UTF8Encoding(false)); } catch (Exception) { }
 
         try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch (Exception) { }
         try { if (Directory.Exists(stage)) DeleteTree(stage); } catch (Exception) { }
         try { if (Directory.Exists(backup)) DeleteTree(backup); } catch (Exception) { }
-        Console.WriteLine("redeploy done: version=" + version + " files=" + files);
+        Say("redeploy done: version=" + version + " files=" + files);
         return files;
     }
 
@@ -315,6 +450,9 @@ public static class CloudSessionAgent
         string wantVersion = Field(body, "clientVersion");
         string pkgUrl = Field(body, "clientUrl");
         string pkgSha = Field(body, "clientSha256");
+        string pkgTarget = Field(body, "clientTargetDir");
+        if (pkgTarget.Length > 0 && !Regex.IsMatch(pkgTarget, "^[A-Za-z0-9._-]{1,64}$"))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid clientTargetDir\"}"); return; }
         bool dry = ctx.Request.QueryString["dry"] == "1";
         if (sessionId.Length == 0 || !Regex.IsMatch(sessionId, "^[A-Za-z0-9_-]{1,64}$"))
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid sessionId\"}"); return; }
@@ -327,8 +465,12 @@ public static class CloudSessionAgent
             { Respond(ctx, 409, "{\"ok\":false,\"error\":\"busy\",\"session\":\"" + CurrentSession + "\"}"); return; }
 
             // 版本比对：只有 WebGame 明确报出"和我期望的不一样"时才动文件
+            if (!dry && pkgTarget.Length > 0) ClientDirName = pkgTarget;
             string localVersion = LocalVersion();
-            if (!dry && wantVersion.Length > 0 && wantVersion != localVersion)
+            string localSha = LocalSha();
+            bool versionMismatch = wantVersion.Length > 0 && wantVersion != localVersion;
+            bool shaMismatch = pkgSha.Length > 0 && pkgSha.ToLowerInvariant() != localSha;
+            if (!dry && (versionMismatch || shaMismatch))
             {
                 if (pkgUrl.Length == 0)
                 {
@@ -338,7 +480,8 @@ public static class CloudSessionAgent
                 }
                 try
                 {
-                    Redeploy(pkgUrl, pkgSha, wantVersion);
+                    if (pkgTarget.Length > 0) ClientDirName = pkgTarget;
+                    Redeploy(pkgUrl, pkgSha, wantVersion.Length > 0 ? wantVersion : Version);
                     localVersion = LocalVersion();
                 }
                 catch (Exception ex)
@@ -380,7 +523,7 @@ public static class CloudSessionAgent
                     + "  \"display\": {\"model\": \"exclusive\"},\r\n"
                     + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
                     + "}\r\n";
-                File.WriteAllText(Path.Combine(GamesRoot, "instances", "1.12.2.json"), instanceJson, new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(GamesRoot, "instances", InstanceId + ".json"), instanceJson, new UTF8Encoding(false));
 
                 if (!dry) StreamControl("game/start");
                 CurrentSession = dry ? "" : sessionId;
@@ -416,7 +559,7 @@ public static class CloudSessionAgent
                 }
                 string sessionDir = Path.Combine(GamesRoot, "saves", CurrentSession);
                 if (CurrentSession.Length > 0 && Directory.Exists(sessionDir)) DeleteTree(sessionDir);
-                var inst = Path.Combine(GamesRoot, "instances", "1.12.2.json");
+                var inst = Path.Combine(GamesRoot, "instances", InstanceId + ".json");
                 var logDir = Path.Combine(GamesRoot, "clients", ClientDirName, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
                 string ended = CurrentSession;

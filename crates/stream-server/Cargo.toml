@@ -46,6 +46,12 @@ tokio-tungstenite = { git = "https://github.com/rustdesk-org/tokio-tungstenite",
 tokio-rustls = { version = "0.26", features = ["logging", "tls12", "ring"], default-features = false }
 rustls-pki-types = "1.11"
 
+# 本机唯一证书：安装包不再带固定证书/私钥。rcgen 0.13 已在 workspace lock 里
+# （webrtc 的证书链依赖），这里的默认 features 用 ring，不引入 aws-lc 的本地构建。
+rcgen = "0.13"
+# 只用来读已有证书的 SAN/有效期，判断"这张证书还能不能代表本机"。
+x509-parser = "0.16"
+
 # #51 cursor: Windows cursor capture (C1) + minimal PNG/base64 for the
 # frontend cursor message (C2). Versions already in the workspace lock
 # (windows-sys 0.52 via scrap's tree, flate2/base64 present) so no new codecs.

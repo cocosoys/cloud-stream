@@ -166,21 +166,19 @@
     </Component>
 
     <!--
-      NeverOverwrite 给三类"这台机器的身份"：配置文件、证书、私钥。MSI 默认在
-      重装/修复时会把它们换成包里的默认值 —— 那就是"修一下"顺手把用户调好的
-      分辨率、口令和证书换掉。这三样是这个产品最不该动的东西。
+      NeverOverwrite 给"这台机器的身份"：配置文件。MSI 默认在重装/修复时会把
+      它换成包里的默认值 —— 那就是"修一下"顺手把用户调好的分辨率、口令换掉。
+      证书/私钥已改为首次启动本机生成，不再由安装包覆盖。
     -->
     <Component Id="Config" Guid="{8F9F9CD8-A72B-4511-8297-96B749462888}" Directory="INSTALLDIR" Win64="yes" NeverOverwrite="yes">
       <File Id="StreamConfig" Source="$(var.BundleDir)\stream-config.toml" KeyPath="yes" />
     </Component>
 
-    <Component Id="Cert" Guid="{DA726FED-5331-416E-B372-ECE8CEA1019C}" Directory="INSTALLDIR" Win64="yes" NeverOverwrite="yes">
-      <File Id="CertPem" Source="$(var.BundleDir)\cert.pem" KeyPath="yes" />
-    </Component>
-
-    <Component Id="Key" Guid="{B60EC7F5-F076-41C7-9D93-F96CF03985B3}" Directory="INSTALLDIR" Win64="yes" NeverOverwrite="yes">
-      <File Id="KeyPem" Source="$(var.BundleDir)\key.pem" KeyPath="yes" />
-    </Component>
+    <!--
+      证书/私钥不再随包安装：每台机器首次启动时按本机 IP 生成唯一身份，
+      启动上报把指纹交给 WebGame 做 per-device pin。以前固定带 cert.pem/key.pem
+      会让新机器拿构建机的身份握手，PKIX/SAN 必然失败。
+    -->
 
     <!--
       VC++ 运行时（app-local）。
@@ -262,8 +260,6 @@
       <ComponentRef Id="ViGEm" />
       <ComponentRef Id="Console" />
       <ComponentRef Id="Config" />
-      <ComponentRef Id="Cert" />
-      <ComponentRef Id="Key" />
       <ComponentRef Id="Crt" />
       <ComponentRef Id="Readme" />
       <ComponentRef Id="Manifest" />

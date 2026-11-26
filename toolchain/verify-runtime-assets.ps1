@@ -17,7 +17,7 @@
   config.toml 里的令牌只打印"已设置/未设置"，不回显内容。
 
 .PARAMETER Root
-  部署根目录，默认 C:\cloud-stream。
+  部署根目录，默认 %ProgramFiles%\cloud-stream；自定义安装目录时显式传 -Root。
 
 .PARAMETER Manifest
   清单路径，默认 <repo>\toolchain\runtime-assets.json。
@@ -26,12 +26,12 @@
   退出码 0 = 全部通过；1 = 有 FAIL。WARN 不影响退出码。
 
 .EXAMPLE
-  pwsh -File toolchain\verify-runtime-assets.ps1 -Root C:\cloud-stream
+  pwsh -File toolchain\verify-runtime-assets.ps1 -Root 'C:\Program Files\cloud-stream'
   pwsh -File toolchain\verify-runtime-assets.ps1 -Root \\192.168.59.128\cloud-stream
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = 'C:\cloud-stream',
+    [string]$Root = (Join-Path $env:ProgramFiles 'cloud-stream'),
     [string]$Manifest = ''
 )
 

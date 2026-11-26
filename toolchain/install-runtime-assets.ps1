@@ -5,7 +5,7 @@
 .DESCRIPTION
   selkies 前端不是我们写的：它是 selkies 发行版的构建产物（index.html + 一个 700 KB 的
   index-*.js + 536 KB 的 selkies-core-*.js + 1996 个 jsdb 键鼠映射）。这些文件以前只在
-  C:\cloud-stream\selkies-web 存在，换机器就只能"从旧机器拷"，拷错了没人知道。
+  C:\Program Files\cloud-stream\selkies-web 存在，换机器就只能"从旧机器拷"，拷错了没人知道。
 
   现在仓库里放了一份 zip（res/runtime-pkg/selkies-web.zip），哈希钉在
   toolchain/runtime-assets.json 的 bundles 段。本脚本：
@@ -18,17 +18,17 @@
   那些是"跟着机器走"的东西（见 docs/runtime-assets.md）。
 
 .PARAMETER Root
-  部署根目录，默认 C:\cloud-stream。
+  部署根目录，默认 %ProgramFiles%\cloud-stream；自定义安装目录时显式传 -Root。
 
 .PARAMETER Force
   已有 selkies-web 时也覆盖（默认会先备份再覆盖；不加 -Force 时若已存在会停下来问）。
 
 .EXAMPLE
-  pwsh -File toolchain\install-runtime-assets.ps1 -Root C:\cloud-stream -Force
+  pwsh -File toolchain\install-runtime-assets.ps1 -Root 'C:\Program Files\cloud-stream' -Force
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = 'C:\cloud-stream',
+    [string]$Root = (Join-Path $env:ProgramFiles 'cloud-stream'),
     [switch]$Force
 )
 

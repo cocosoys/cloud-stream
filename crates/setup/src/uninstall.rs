@@ -71,7 +71,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING,
 };
 
-use crate::install::{self, TASK_NAME};
+use crate::install::{self, AGENT_PORT, TASK_AGENT_NAME, TASK_NAME};
 use crate::report::{stamp, Report};
 use crate::sys::{self, command, confirm, dialog, ElevateError, CREATE_NO_WINDOW};
 
@@ -380,7 +380,16 @@ fn main_stage(opts: &Opts) -> i32 {
 /// 第 1 步：停并删看门狗任务。返回的 `TaskEnd` 由调用方决定"算不算失败" ——
 /// `steps()` 把 `Stuck` 当致命（看门狗会把服务拉起来），单步调用也一样。
 fn step_task(dir: &Path, task: &str, force: bool, report: &Report) -> TaskEnd {
-    stop_task(task, dir, force, report)
+    let primary = stop_task(task, dir, force, report);
+    // agent 与推流是两个任务；卸载时两个都要收。agent 停不下来不该把“删目录”
+    // 判成失败 —— 但必须写进结论，否则下一分钟看门狗又把 agent 拉起来。
+    if task == TASK_NAME {
+        let agent = stop_task(TASK_AGENT_NAME, dir, force, report);
+        if !matches!(agent, TaskEnd::Absent | TaskEnd::Removed) {
+            report.note("  [warn] agent 任务未完全停止，删目录前请确认 8090 已释放");
+        }
+    }
+    primary
 }
 
 /// 第 2 步：停掉这个目录下的 `stream-server.exe`，以及开在这个目录里的控制台。
@@ -389,8 +398,11 @@ fn step_task(dir: &Path, task: &str, force: bool, report: &Report) -> TaskEnd {
 /// 它不关，Inno 最后删目录那一步就会失败（见 `APP_EXES` 的注释）。
 fn step_procs(dir: &Path, report: &Report) {
     let killed = kill_servers_under(dir, Some(report));
-    if killed == 0 {
+    let agents = kill_pids_under(dir, &["cloud-session-agent.exe"], Some(report));
+    if killed + agents == 0 {
         report.note("  [ok] 这个目录下没有在跑的实例");
+    } else if agents > 0 {
+        report.note(&format!("  [ok] 收掉 {agents} 个 cloud-session-agent.exe"));
     }
     kill_consoles_under(dir, report);
     // 给了时间还不退，就别假装删得动。
@@ -1094,10 +1106,14 @@ fn close_inbound(dir: &Path, report: &Report) -> usize {
         ]
         .map(str::to_owned),
     );
+    names.push(format!("cloud-stream agent {AGENT_PORT}"));
 
     for name in &names {
         let _ = sys::netsh(&format!("advfirewall firewall delete rule name=\"{name}\""));
     }
+    // agent 的 HttpListener 需要 URL ACL；卸载不删就留下一个指向已不存在目录的
+    // 空规则，下一次安装同端口时容易撞上旧账户。
+    let _ = sys::netsh(&format!("http delete urlacl url=http://+:{AGENT_PORT}/"));
     // "Windows 已阻止此应用的部分功能"留下的 BLOCK 规则：BLOCK 优先于 allow，
     // 留着就是"规则看着都在、一个包都过不去"。
     let _ = sys::netsh(&format!(

@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::handshake::server::{Request, Response},
+    tungstenite::http::HeaderValue,
     WebSocketStream,
 };
 use tokio_rustls::{rustls, TlsAcceptor};
@@ -46,6 +47,44 @@ use crate::signaling::SessionRegistry;
 /// 映射写成独立函数而不是内联在 `handle_inner` 里，是因为它是**唯一**一处
 /// 需要跟着 `Route` 变化的地方：以后加端点时，编译器不会提醒你补策略，
 /// 但补在这里至少只有一处会漏。
+/// 在 101 响应里回显一个子协议。
+///
+/// 浏览器（Chrome/Edge）在握手请求带了非空的 `Sec-WebSocket-Protocol` 时，
+/// 若服务端 101 不回选定的子协议，会直接判握手失败（`readyState=3`）。
+/// selkies 前端只在令牌来自 URL 片段时才发 `selkies, selkies.token.<b64url>`，
+/// 所以缺这一行会让「片段令牌」页面永远停在重连横幅上。
+///
+/// 选择顺序：`selkies` 优先（它是协议名，令牌子协议只用于鉴权）；其次任意
+/// 非令牌子协议；都没有才回显令牌子协议。令牌本身已经是客户端发来的，
+/// 回显它不额外泄露。
+fn echo_ws_subprotocol(req: &Request, mut resp: Response) -> Response {
+    let offered = req
+        .headers()
+        .get("Sec-WebSocket-Protocol")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let chosen = offered
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .min_by_key(|name| {
+            if name.eq_ignore_ascii_case("selkies") {
+                0
+            } else if name.starts_with(crate::security::token::PROTOCOL_PREFIX) {
+                2
+            } else {
+                1
+            }
+        });
+    if let Some(name) = chosen {
+        if let Ok(value) = HeaderValue::from_bytes(name.as_bytes()) {
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", value);
+        }
+    }
+    resp
+}
+
 fn surface_of(route: &Route) -> EventKind {
     EventKind::Http(match route {
         Route::Status => Endpoint::Status,
@@ -714,8 +753,8 @@ where
             let prefixed = PrefixedStream { head, pos: 0, inner: stream };
             // The route was already classified as signaling; the callback only
             // confirms the request method/token with tungstenite and accepts.
-            let ws: WebSocketStream<PrefixedStream<S>> = accept_hdr_async(prefixed, |_req: &Request, resp: Response| {
-                Ok(resp)
+            let ws: WebSocketStream<PrefixedStream<S>> = accept_hdr_async(prefixed, |req: &Request, resp: Response| {
+                Ok(echo_ws_subprotocol(req, resp))
             })
             .await
             .map_err(|err| anyhow!("signaling upgrade failed: {err}"))?;
@@ -793,7 +832,9 @@ where
 
             let prefixed = PrefixedStream { head, pos: 0, inner: stream };
             let ws: WebSocketStream<PrefixedStream<S>> =
-                accept_hdr_async(prefixed, |_req: &Request, resp: Response| Ok(resp))
+                accept_hdr_async(prefixed, |req: &Request, resp: Response| {
+                    Ok(echo_ws_subprotocol(req, resp))
+                })
                     .await
                     .map_err(|err| anyhow!("websockets upgrade failed: {err}"))?;
             crate::http::ws_media::run(ws, cfg, registry.clone(), pipelines, permit, peer, grant).await?;

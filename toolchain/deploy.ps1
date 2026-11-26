@@ -67,6 +67,11 @@
     用途是把"要一个能装到新机器上的包"和"部署到 .148"这两件事分开 ——
     前者不需要目标机开机，也不该因为 ssh 连不上而整条命令失败。
 
+.PARAMETER EmbedCert
+    把构建端 toolchain\cert-<IP末位>.pem / key-<IP末位>.pem 塞进整包。
+    默认**不塞**：证书必须由每台机器首次 --run 时自己生成，否则新机器会拿着
+    构建机的身份去握手。只有明确要复刻某台机器的旧证书时才开这个开关。
+
 .PARAMETER Bootstrap
     一次性引导：建目录、开 sshd 自启、补防火墙规则、上传启动脚本、核对计划任务。
     可以单独跑，也可以和正常部署一起跑（幂等）。
@@ -104,6 +109,8 @@ param(
     [switch]$DryRun,
     # 只构建 + 打包，不连被控机。见 .PARAMETER PackageOnly。
     [switch]$PackageOnly,
+    # 明确要求把构建端某台机器的旧证书塞进包（默认关闭）。
+    [switch]$EmbedCert,
     [switch]$Bootstrap,
     # 回滚入口：把构建端归档的上一版重新发上去（不编译、不打包）。
     [switch]$Rollback,
@@ -173,6 +180,8 @@ $LauncherNames = @(
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalExe = Join-Path $RepoRoot 'target\release\stream-server.exe'
+# 云游戏会话代理：和推流服务一起进包，安装后由 --finish 注册成独立计划任务。
+$LocalAgent = Join-Path $RepoRoot 'target\cloud-session-agent.exe'
 # 可视化控制台 / 安装器（同一个 exe 的两个角色）。刻意不链接 stream-server
 # （377 KB，秒开），所以是独立产物。
 #
@@ -501,11 +510,11 @@ function Find-CrtDll {
 
 function Write-BundleReadme([string]$Path, [bool]$Tls) {
     $tlsLine = if ($Tls) { 'cert.pem / key.pem  TLS 自签证书（浏览器会提示不受信任）' } else {
-        '本包未附带证书 -> 明文 HTTP，剪贴板同步不可用（需要安全上下文）'
+        '证书不随包分发：首次启动按本机 IP 生成独立自签证书（https；浏览器会提示不受信任）'
     }
     # 浏览器地址跟着证书走：有证书就是 https，没有就是 http。写死其中一个，
     # 另一半机器上就是一条打不开的链接 —— 而这种"照文档点、打不开"最难自查。
-    $scheme = if ($Tls) { 'https' } else { 'http' }
+    $scheme = 'https'
     $text = @"
 cloud-stream 被控端整包
 =======================
@@ -618,6 +627,17 @@ function New-DeployBundle {
     $dllPath = Join-Path $BundleDir 'ViGEmClient.dll'
     if (Test-Path $LocalExe) { Copy-Item $LocalExe $exePath -Force }
     if (Test-Path $LocalVigem) { Copy-Item $LocalVigem $dllPath -Force }
+    # agent 放在 tools\agent：和 jdk/tools 同级，安装器 [Files] 递归复制会带上；
+    # FindInstallRoot 从 agent 目录向上找 stream-server.exe，正好落在运行根。
+    $agentDir = Join-Path $BundleDir 'tools\agent'
+    New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+    if (Test-Path $LocalAgent) {
+        Copy-Item $LocalAgent (Join-Path $agentDir 'cloud-session-agent.exe') -Force
+    } elseif (-not $SkipBackend) {
+        throw "没有 $LocalAgent，先构建 cloud-session-agent（去掉 -SkipBackend）"
+    } else {
+        Write-Note '本机没有 cloud-session-agent.exe，包里不会有会话代理'
+    }
 
     # VC++ 运行时跟着包走（app-local）。理由见 Find-CrtDll：这是"装了起不来"
     # 这个失败模式的根治，而不是垫一块提示文字。
@@ -636,7 +656,9 @@ function New-DeployBundle {
     # 体积翻一倍（包里含一份自带这个包的 9 MB exe），以及"我该双击哪个"
     # 这个问题本来就不该存在。
 
-    $cert = Resolve-CertPair
+    # 默认不把构建机的证书塞进包：新机器首次 --run 会生成本机唯一证书，
+    # 由启动上报把指纹交给 WebGame 做 per-device pin。只有 -EmbedCert 时才复刻旧证书。
+    $cert = if ($EmbedCert) { Resolve-CertPair } else { $null }
     if ($cert) {
         Copy-Item $cert.Cert (Join-Path $BundleDir 'cert.pem') -Force
         Copy-Item $cert.Key (Join-Path $BundleDir 'key.pem') -Force
@@ -670,6 +692,10 @@ function New-DeployBundle {
             } else { $null })
         dll      = $(if (Test-Path $dllPath) {
                 [ordered]@{ bytes = (Get-Item $dllPath).Length; md5 = (Get-Md5 $dllPath) }
+            } else { $null })
+        agent    = $(if (Test-Path (Join-Path $agentDir 'cloud-session-agent.exe')) {
+                $agentExe = Join-Path $agentDir 'cloud-session-agent.exe'
+                [ordered]@{ bytes = (Get-Item $agentExe).Length; md5 = (Get-Md5 $agentExe) }
             } else { $null })
         # app-local 的 VC++ 运行时。`null` = 没带上，那台机器遇到"缺 VC++"
         # 的老故障就还是会双击没反应 —— 所以它是包指纹里该有的一项。
@@ -710,11 +736,11 @@ function New-DeployBundle {
     $exeMb = $(if (Test-Path $exePath) { (Get-Item $exePath).Length / 1MB } else { 0 })
     Write-Ok ("产物目录 {0}" -f $BundleDir)
     Write-Ok ("  exe {0:N1} MB / 前端 {1} 文件 {2:N1} MB / 证书 {3}" -f $exeMb, $web.Count, ($webBytes / 1MB),
-        $(if ($cert) { "yes（$($cert.Stem)）" } else { 'NO（明文 HTTP）' }))
+        $(if ($cert) { "yes（$($cert.Stem)）" } else { '无（首次启动本机生成）' }))
     Write-Ok ("  {0}（{1:N2} MB）" -f $BundleZip, ($zipBytes / 1MB))
     if (-not $exeMb) { Write-Note '包里没有 stream-server.exe（-SkipBackend 且本机没构建过）' }
     if (-not $cert) {
-        Write-Note "包里没有 cert.pem/key.pem：部署后是明文 HTTP，剪贴板同步不可用。把证书放到 $PSScriptRoot\cert-<IP末位>.pem 与 key-<IP末位>.pem 可自动带上。"
+        Write-Note "证书不随包分发：首次 --run 会按本机上报 IP 生成唯一证书，并由启动上报把指纹登记到 WebGame。"
     }
 }
 

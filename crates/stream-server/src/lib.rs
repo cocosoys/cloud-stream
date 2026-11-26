@@ -55,6 +55,7 @@ pub mod run;
 pub mod report;
 pub mod security;
 pub mod signaling;
+pub mod tls;
 pub mod update;
 pub mod version;
 pub mod webrtc;

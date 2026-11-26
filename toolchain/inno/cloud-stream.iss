@@ -27,6 +27,7 @@
 #define AppExeName "stream-server.exe"
 #define ConsoleExe "stream-setting.exe"
 #define TaskName "MCStreamSrv"
+#define TaskAgentName "MCStreamAgent"
 #define AppPublisher "SOYS"
 
 ; 安装器自己的图标，也是"应用和功能"里那一行的图标（UninstallDisplayIcon 指
@@ -157,7 +158,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; payload 就是运行根本身：2018 个文件，里面没有 stream-setting.exe（构建时刻意
 ; 排除，否则会出现"exe 里嵌着包含自己的包"）。控制台那一份在下一行补进来。
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "stream-config.toml"
+Source: "{#PayloadDir}\stream-config.toml"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 Source: "{#ConsoleExePath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
@@ -293,8 +295,14 @@ begin
   Log('停掉可能在跑的旧实例');
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN {#TaskName}', '', SW_HIDE,
        ewWaitUntilTerminated, Code);
+  // agent 同样要停：它开着 8090、锁着 tools\agent\cloud-session-agent.exe。
+  // 升级时文件被占用的表现和“装到一半失败”一样，但根因是另一条任务。
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN {#TaskAgentName}', '', SW_HIDE,
+       ewWaitUntilTerminated, Code);
   // `taskkill` 找不到进程时退出码是 128，那是最常见的情况（本来就没跑），
   // 所以只看"起不起得来"，不看退出码。
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM cloud-session-agent.exe', '', SW_HIDE,
+       ewWaitUntilTerminated, Code);
   if not Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExeName}', '', SW_HIDE,
               ewWaitUntilTerminated, Code) then
   begin
