@@ -1252,6 +1252,17 @@ try {
     if (-not $SkipBackend -and -not $SkipBuild) {
         Write-Step '构建后端（cargo build --release -p stream-server）'
         Initialize-BuildEnv
+        <#
+            build.rs 只在它自己声明的输入（build.rs / .git/HEAD / Cargo.toml）变化时
+            重跑。**只改 src 时它不会重跑**，`CS_BUILT_AT` 就沿用上一次构建的时间戳，
+            于是 12-01 编出来的 exe 在 `/api/v1/version` 里报 11-25（实测踩过，排查时
+            差点把它当成"没换包"）。这两个变量同时是 `rerun-if-env-changed` 的触发点：
+            显式给值既保证时间戳是真的，也让 commit/dirty 不再依赖 .git 探测是否成功。
+        #>
+        $env:CS_GIT_COMMIT = (& git -C $RepoRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
+        $env:CS_GIT_DIRTY = if ((& git -C $RepoRoot status --porcelain --untracked-files=no 2>$null | Out-String).Trim()) { 'true' } else { 'false' }
+        $env:CS_BUILT_AT = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString()
+        Write-Info "build stamp: $($env:CS_GIT_COMMIT) / dirty=$($env:CS_GIT_DIRTY) / built_at=$($env:CS_BUILT_AT)"
         $sw = [Diagnostics.Stopwatch]::StartNew()
         Invoke-Native -Exe 'cargo' -Arguments @('build', '--release', '-p', 'stream-server', '--manifest-path', (Join-Path $RepoRoot 'Cargo.toml')) -Quiet
         $sw.Stop()
