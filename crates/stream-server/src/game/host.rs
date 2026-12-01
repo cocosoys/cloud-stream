@@ -68,8 +68,16 @@ pub struct Status {
     pub last_exit: Option<Exit>,
     pub restarts: u32,
     pub display_model: &'static str,
+    /// 桌面**现在**的分辨率（`EnumDisplaySettingsW` 读到的实际值）。
+    ///
+    /// 以前这里报的是"目标尺寸"（`display.width/height`，缺省回落到 1920×1080），
+    /// 那是一个愿望而不是事实：一台 1366×768 的机器会把 1920×1080 写进 health，
+    /// 人一看"窗口 1366×768 / 显示 1920×1080"就开始查一个不存在的缩放问题。
     pub display_width: u32,
     pub display_height: u32,
+    /// 启动时按实例配置算出来的目标尺寸，只用于对比"想要的"和"实际的"。
+    pub display_target_width: u32,
+    pub display_target_height: u32,
     /// 存档目录下 `crash-reports\*.txt` 的数量。
     ///
     /// 只报数量不报内容：数量变化说明"刚刚崩过"，内容要人去读。把内容塞进 JSON
@@ -426,6 +434,11 @@ impl GameHost {
         let size = guard.size;
         drop(guard);
 
+        // "实际"读桌面，"目标"用启动时算的那个。两者不一致本身不是错误
+        // （exclusive 下游戏跟着桌面走，尺寸参数只是兜底），但它解释了大量
+        // "画面没铺满"的现场，所以两个都报。
+        let actual = crate::dispatch::display::current().unwrap_or(size);
+
         Status {
             instance: self.id.clone(),
             name: if self.spec.name.is_empty() {
@@ -443,8 +456,10 @@ impl GameHost {
                 DisplayModel::Exclusive => "exclusive",
                 DisplayModel::Windowed => "windowed",
             },
-            display_width: size.0,
-            display_height: size.1,
+            display_width: actual.0,
+            display_height: actual.1,
+            display_target_width: size.0,
+            display_target_height: size.1,
             crash_reports: count_crash_reports(&self.spec.saves_path(&self.paths)),
             window: pid.and_then(describe_window),
         }

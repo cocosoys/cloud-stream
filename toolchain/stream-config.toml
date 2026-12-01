@@ -155,3 +155,9 @@ kiosk_autolock = true
 kiosk_policy = true
 kiosk_hook = true
 # kiosk_password = 'sha256i:10000:...'
+
+# 串流期间藏不藏被控端任务栏（开始菜单/时钟那一条）。
+# auto = 跟着 kiosk（默认）；always = 有画面就藏；never = 从不藏。
+# 只切可见性：不改分辨率、不改工作区，最后一个观众离开或进程退出时还原，
+# 且不会动"用户自己设了自动隐藏"的任务栏。
+taskbar = 'auto'

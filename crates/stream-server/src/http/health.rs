@@ -31,6 +31,7 @@
 //! * `POST /api/v1/control/session/kick` —— 踢掉当前会话，客户端会自己重连。
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hbb_common::serde_json::{json, Value};
@@ -792,7 +793,9 @@ where
     // "这台机器没配游戏"与"这个版本还不知道游戏"是两件事，页面上要能区分。
     let game_payload = match game {
         Some(host) => {
-            let mut v = json!(host.status().await);
+            let status = host.status().await;
+            note_cover_gap(&status);
+            let mut v = json!(status);
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("enabled".to_owned(), json!(true));
             }
@@ -826,6 +829,16 @@ where
         // 尤其是 `password_set` —— 一个锁着又没配口令的部署，面板必须当场说清
         // "这里只能用 --unlock 或 Ctrl+Alt+Del"，而不是等运维猜。
         object.insert("kiosk".to_owned(), json!(crate::kiosk::status()));
+        // 任务栏：跨设备排查时唯一能区分"代码没生效"和"生效了但画面还有别的
+        // 条"的一组数。`mode/enabled` 来自配置，其余来自 `platform::taskbar`
+        // 的现场状态；`never` 的部署也会给出这几个键，只是永远 `hidden=0`。
+        object.insert(
+            "taskbar".to_owned(),
+            json!(crate::platform::taskbar::snapshot(
+                cfg.taskbar.as_str(),
+                cfg.taskbar_hide(),
+            )),
+        );
     }
     let body = payload.to_string();
     let (status, text) = if healthy { (200u16, "OK") } else { (503u16, "Service Unavailable") };
@@ -837,6 +850,48 @@ where
         body.as_bytes(),
     )
     .await
+}
+
+/// 已做过覆盖自检的 pid。同一个进程只记一条：health 是被轮询的端点
+/// （ERP 90s 一次、页面 10s 一次），每次打一条会把日志淹掉。
+static COVER_CHECKED_PID: AtomicU32 = AtomicU32::new(0);
+
+/// 游戏窗口铺没铺满桌面 —— **只记日志，不动窗口**。
+///
+/// 为什么不顺手 `SetWindowPos` 纠正：MC 会把窗口尺寸记进自己的内存状态，退出时
+/// 整份写回 `options.txt`。我们改一次，下一次启动就按这个"纠正后"的尺寸起来，
+/// 而在分辨率又变过的机器上它会变成一个新的错值 —— 修了一个症状，制造了一个
+/// 更难查的因。
+fn note_cover_gap(status: &crate::game::host::Status) {
+    let Some(pid) = status.pid else { return };
+    let Some(win) = status.window.as_ref() else { return };
+    if !win.visible || win.minimized {
+        return;
+    }
+    if COVER_CHECKED_PID.load(Ordering::Relaxed) == pid {
+        return;
+    }
+    let Some((dw, dh)) = crate::dispatch::display::current() else { return };
+    COVER_CHECKED_PID.store(pid, Ordering::Relaxed);
+    if win.width.max(0) as u32 != dw || win.height.max(0) as u32 != dh {
+        log::warn!(
+            "game: 窗口没有铺满桌面 —— window={}x{}@{},{} desktop={}x{} model={} \
+             （只记录不改窗口；exclusive 下两者应相等，不等说明这一局不是启动即全屏）",
+            win.width,
+            win.height,
+            win.x,
+            win.y,
+            dw,
+            dh,
+            status.display_model
+        );
+    } else {
+        log::info!(
+            "game: 窗口铺满桌面 {dw}x{dh} model={} class={}",
+            status.display_model,
+            win.class
+        );
+    }
 }
 
 /// `POST /api/v1/control/<action>`。

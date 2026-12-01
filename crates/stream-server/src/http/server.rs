@@ -759,6 +759,19 @@ where
             .await
             .map_err(|err| anyhow!("signaling upgrade failed: {err}"))?;
 
+            // WebRTC 这条线同样得把被控端任务栏藏起来。
+            //
+            // 任务栏带 `WS_EX_TOPMOST`，MC 的全屏窗口（`fullscreen:true`，
+            // 实测 0,0 整屏）压不过它，采到的是桌面合成结果 —— 画面底部永远
+            // 压着开始菜单和时钟，玩家看到的就是"没按 F11 的样子"。
+            // `ws_media` 那条线早就在 `ws_media.rs` 里挂了这个守卫，信令这条
+            // 一直漏着：同一个页面走 WebRTC 时任务栏就回来了。守卫跟着会话走，
+            // 藏不藏看 `taskbar` 配置（`auto` = 跟着 kiosk），引用计数、多屏枚举
+            // 与看门狗都在 `platform::taskbar`。
+            let _taskbar = cfg
+                .taskbar_hide()
+                .then(crate::platform::taskbar::TaskbarHide::acquire);
+
             websession::run(ws, cfg, registry, pipelines, client, permit, grant).await?;
         }
 

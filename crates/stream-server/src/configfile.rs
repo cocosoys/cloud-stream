@@ -135,6 +135,8 @@ pub struct FileConfig {
     pub kiosk_hook: Option<bool>,
     /// 网页解锁口令的哈希。空串 = 清除。
     pub kiosk_password: Option<String>,
+    /// 串流期间藏不藏任务栏：`auto`（默认，跟 kiosk）/ `always` / `never`。
+    pub taskbar: Option<String>,
 
     // ---- 诊断 ----
     pub no_hdr: Option<bool>,
@@ -298,6 +300,15 @@ impl FileConfig {
         if let Some(v) = self.kiosk_hook {
             cfg.kiosk_hook = v;
         }
+        if let Some(v) = self.taskbar.as_deref() {
+            match crate::config::TaskbarMode::parse(v) {
+                Some(mode) => cfg.taskbar = mode,
+                None => warnings.push(format!(
+                    "taskbar = {v:?} 只认 auto / always / never，保留 {}",
+                    cfg.taskbar.as_str()
+                )),
+            }
+        }
         if let Some(v) = self.kiosk_password.as_deref() {
             let v = v.trim();
             if v.is_empty() {
@@ -373,6 +384,7 @@ impl FileConfig {
             kiosk_policy: Some(cfg.kiosk_policy),
             kiosk_hook: Some(cfg.kiosk_hook),
             kiosk_password: Some(cfg.kiosk_password.clone().unwrap_or_default()),
+            taskbar: Some(cfg.taskbar.as_str().to_owned()),
         }
     }
 }
@@ -725,6 +737,10 @@ pub fn render_toml(cfg: &Config) -> String {
     out.push_str("# kiosk_password: 网页解锁口令的哈希，用 `stream-server.exe --kiosk-hash` 生成。\n");
     out.push_str("# 空串 = 不提供网页解锁，只能用 `--unlock` 或 Ctrl+Alt+Del。\n");
     out.push_str(&kv_str("kiosk_password", cfg.kiosk_password.as_deref().unwrap_or("")));
+    out.push_str("# taskbar: 串流期间藏不藏被控端任务栏（开始菜单/时钟那条）。\n");
+    out.push_str("# auto = 跟着 kiosk（默认，锁输入的机器才藏）；always = 有画面就藏；never = 从不藏。\n");
+    out.push_str("# 只影响显示与隐藏，不改分辨率、不改工作区，退出/进程结束时还原。\n");
+    out.push_str(&kv_str("taskbar", cfg.taskbar.as_str()));
     out.push('\n');
 
     out.push_str("# ---------- 诊断 ----------\n");
@@ -926,6 +942,32 @@ mod tests {
         assert_eq!(cfg.input_policy, InputPolicy::default());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("everyone"));
+    }
+
+    /// 任务栏键：三值都能读进配置，拼错保留默认并告警（而不是"改了没生效"
+    /// 那种没人查得出来的静默失败）。
+    #[test]
+    fn taskbar_mode_reads_from_the_file_and_rejects_typos() {
+        for (text, want) in [
+            ("taskbar = 'auto'\n", crate::config::TaskbarMode::Auto),
+            ("taskbar = 'always'\n", crate::config::TaskbarMode::Always),
+            ("taskbar = 'never'\n", crate::config::TaskbarMode::Never),
+        ] {
+            let mut cfg = Config::default();
+            let mut warnings = Vec::new();
+            parse_file(text).unwrap().apply(&mut cfg, &mut warnings);
+            assert_eq!(cfg.taskbar, want, "{text}");
+            assert!(warnings.is_empty(), "{text} 不该告警：{warnings:?}");
+        }
+
+        let mut cfg = Config::default();
+        let mut warnings = Vec::new();
+        parse_file("taskbar = 'hide'\n")
+            .unwrap()
+            .apply(&mut cfg, &mut warnings);
+        assert_eq!(cfg.taskbar, crate::config::TaskbarMode::default());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("hide"), "{warnings:?}");
     }
 
     #[test]

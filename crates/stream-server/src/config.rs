@@ -56,6 +56,49 @@ impl Default for InputPolicy {
     }
 }
 
+/// 串流期间要不要把被控端任务栏藏起来（见 [`crate::platform::taskbar`]）。
+///
+/// 为什么不复用 `kiosk`：任务栏是**画面问题**，kiosk 是**输入问题**。一台只想
+/// 让桌面铺满的机器不该为了藏一条黑边而把键盘锁起来；反过来，一台锁了键盘的
+/// 机器也可能希望保留任务栏给人看时钟。三者拆开之后，"这台机器怎么表现"就
+/// 只由这一个键描述，换设备时不用连猜三个开关的组合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarMode {
+    /// 跟随 `kiosk`：开托管就藏，纯桌面串流不动。默认值，等价于历史行为。
+    Auto,
+    /// 只要有人在看就藏。
+    Always,
+    /// 从不藏。
+    Never,
+}
+
+impl TaskbarMode {
+    /// 名字就是配置文件里能写的值。不认识的一律 `None`，由调用方保留默认并
+    /// 告警 —— 与 `--input-policy` / `--encoder` 同一套约定。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "always" | "on" | "true" => Some(Self::Always),
+            "never" | "off" | "false" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+impl Default for TaskbarMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 /// 配置文件不能用：读不出来、格式不对、键名拼错、类型不对。
 ///
 /// 单独一个类型而不是裸 `String`，是为了让 `app::run` 能用退出码 2 把"配置错"
@@ -384,6 +427,15 @@ pub struct Config {
     /// 最小化，而串流采的是整屏。见 [`crate::kiosk`]。
     pub kiosk: bool,
 
+    /// 串流期间藏不藏任务栏：`auto` / `always` / `never`，默认 `auto`（= 跟着
+    /// `kiosk`）。
+    ///
+    /// 为什么要独立成键而不是写死在 kiosk 里面：这条分支决定的是"画面上有没有
+    /// 一条开始菜单"，与"键盘锁不锁"没有因果关系。把它做成三值之后，同一份
+    /// 二进制可以同时服务"游戏机"（auto）和"远程桌面"（never），不需要两台机器
+    /// 各编一个版本 —— 也就没有"某台机器忘了改常量"这种事。
+    pub taskbar: TaskbarMode,
+
     /// 游戏启动后自动上锁。
     ///
     /// 与 `kiosk` 分开是有意的：手工锁（面板上点一下）与自动锁的风险完全不同。
@@ -504,6 +556,7 @@ impl Default for Config {
             // 锁定默认关，但"关"的是**行为**不是**能力**：策略与钩子两层的默认
             // 值是开，`kiosk` 打开之后立刻是完整的 2 档锁定，不需要再记两个开关。
             kiosk: false,
+            taskbar: TaskbarMode::default(),
             kiosk_autolock: false,
             kiosk_policy: true,
             kiosk_hook: true,
@@ -525,6 +578,16 @@ impl Config {
     pub fn webrtc_udp_ports(&self) -> Option<(u16, u16)> {
         let (min, max) = (self.webrtc_udp_port_min, self.webrtc_udp_port_max);
         (min >= 1024 && max >= min).then_some((min, max))
+    }
+
+    /// 这一次要不要藏任务栏。`auto` 就是历史行为（跟着 `kiosk`），放在这里
+    /// 而不是散在两条串流分支里，是为了让"谁决定藏"只有一处答案。
+    pub fn taskbar_hide(&self) -> bool {
+        match self.taskbar {
+            TaskbarMode::Auto => self.kiosk,
+            TaskbarMode::Always => true,
+            TaskbarMode::Never => false,
+        }
     }
 
     /// #110: 这次部署的门。
@@ -910,6 +973,22 @@ impl Config {
                 "--print-java" => cfg.print_java = true,
                 "--kiosk" => cfg.kiosk = true,
                 "--no-kiosk" => cfg.kiosk = false,
+                // 任务栏：一个带值的开关 + 两个惯用简写。拼错保留默认并告警，
+                // 与 `--input-policy` 同一条规则 —— 启动参数写错不该让被控机
+                // 起不来，而"藏不藏任务栏"错了顶多是画面难看。
+                "--taskbar" => {
+                    if let Some(v) = iter.next() {
+                        match TaskbarMode::parse(&v) {
+                            Some(mode) => cfg.taskbar = mode,
+                            None => log::warn!(
+                                "unknown --taskbar {v} (expected auto|always|never), keeping {}",
+                                cfg.taskbar.as_str()
+                            ),
+                        }
+                    }
+                }
+                "--taskbar-hide" => cfg.taskbar = TaskbarMode::Always,
+                "--no-taskbar-hide" => cfg.taskbar = TaskbarMode::Never,
                 "--kiosk-autolock" => cfg.kiosk_autolock = true,
                 "--no-kiosk-autolock" => cfg.kiosk_autolock = false,
                 "--kiosk-policy" => cfg.kiosk_policy = true,
@@ -1015,6 +1094,35 @@ mod tests {
     #[test]
     fn keyframe_secs_reads_the_flag() {
         assert_eq!(parse(&["--keyframe-secs", "4"]).keyframe_period().as_secs(), 4);
+    }
+
+    /// 任务栏三值：默认 auto 必须等价于历史行为（跟着 kiosk），否则升级一台
+    /// 老机器就会静默多藏或不少藏一条。
+    #[test]
+    fn taskbar_auto_follows_kiosk_and_the_two_explicit_modes_win() {
+        let plain = parse(&[]);
+        assert_eq!(plain.taskbar, TaskbarMode::Auto);
+        assert!(!plain.taskbar_hide(), "没开 kiosk 时 auto 不藏");
+
+        let kiosk = parse(&["--kiosk"]);
+        assert!(kiosk.taskbar_hide(), "开了 kiosk 时 auto 藏");
+
+        // 显式值压过 kiosk，两个方向都要能表达。
+        assert!(!parse(&["--kiosk", "--no-taskbar-hide"]).taskbar_hide());
+        assert!(parse(&["--taskbar-hide"]).taskbar_hide());
+        assert!(!parse(&["--taskbar", "never"]).taskbar_hide());
+        assert!(parse(&["--taskbar", "always"]).taskbar_hide());
+    }
+
+    #[test]
+    fn taskbar_names_round_trip() {
+        for name in ["auto", "always", "never"] {
+            assert_eq!(TaskbarMode::parse(name).map(TaskbarMode::as_str), Some(name));
+        }
+        // 布尔口吻也给认，老命令行里写 true/false 的人不用改。
+        assert_eq!(TaskbarMode::parse("true"), Some(TaskbarMode::Always));
+        assert_eq!(TaskbarMode::parse("false"), Some(TaskbarMode::Never));
+        assert_eq!(TaskbarMode::parse("nonsense"), None);
     }
 
     #[test]

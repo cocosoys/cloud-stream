@@ -63,6 +63,7 @@ pub const ENCODERS: &[&str] = &["auto", "nvenc", "amf", "qsv"];
 pub const MODES: &[&str] = &["webrtc", "websockets"];
 pub const INPUT_POLICIES: &[&str] = &["exclusive", "shared"];
 pub const MIC_DEFAULTS: &[&str] = &["auto", "off"];
+pub const TASKBAR_MODES: &[&str] = &["auto", "always", "never"];
 
 /// 可编辑的键。顺序即表单里的顺序。
 pub const KEYS: &[Key] = &[
@@ -143,6 +144,14 @@ pub const KEYS: &[Key] = &[
         kind: Kind::Num(0, 15),
         label: "采集哪块屏（DXGI 序号，0 = 主屏）",
         brief: "采集哪块屏",
+    },
+    // 任务栏：画面问题，不是输入问题，所以与 kiosk 分开成一个键。三值枚举而
+    // 不是布尔，是因为"跟 kiosk 走"和"永远不藏"都要能表达。
+    Key {
+        name: "taskbar",
+        kind: Kind::Enum(TASKBAR_MODES),
+        label: "任务栏（auto = 跟着 kiosk；always 有画面就藏；never 不藏）",
+        brief: "任务栏",
     },
     Key {
         name: "no_hdr",
