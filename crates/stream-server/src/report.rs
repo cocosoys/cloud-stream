@@ -20,7 +20,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::config::Config;
+use crate::provisioning::{ConfigProvisioning, ProvisioningSource};
 
 /// 单次请求的连接/读写超时。
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -34,23 +37,23 @@ pub fn spawn(cfg: &Config) {
     if !cfg.mc_report {
         return;
     }
-    let url = match cfg.mc_report_url.as_deref() {
-        Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
-        _ => {
+    // 供给来源：当前等价于“读 Config”，换来源时只换实现，不影响下面的上报流程。
+    let source = ConfigProvisioning::new(cfg);
+    let url = match source.platform_url() {
+        Some(u) => u,
+        None => {
             log::info!("mc_report 开着但 mc_report_url 为空，跳过启动上报。");
             return;
         }
     };
     // 上报密钥留空时退到 auth_token：两者默认同值，服务端按 TOFU 记住首报值。
-    let key = cfg
-        .mc_report_key
-        .clone()
-        .or_else(|| cfg.auth_token.clone())
-        .unwrap_or_default();
-    if key.trim().is_empty() {
-        log::warn!("mc_report_key 与 auth_token 都是空，服务端会拒绝无密钥的登记，跳过上报。");
-        return;
-    }
+    let key = match source.credential() {
+        Some(k) => k,
+        None => {
+            log::warn!("mc_report_key 与 auth_token 都是空，服务端会拒绝无密钥的登记，跳过上报。");
+            return;
+        }
+    };
     let ip = cfg
         .mc_report_ip
         .clone()
@@ -97,6 +100,25 @@ fn url_base(url: &str) -> String {
     format!("{}://{}", &url[..scheme_end], &rest[..host_end])
 }
 
+/// `device.report` v1（契约见 WebGame 仓库 `contracts/device-report.schema.json`）。
+///
+/// 字段顺序与改造前 `serde_json::json!` 一致；证书字段缺省时整键省略，
+/// 与旧实现“只有 tls 且读到证书才插入”的行为相同。
+#[derive(Serialize)]
+struct ReportBody<'a> {
+    name: &'a str,
+    ip: &'a str,
+    port: u16,
+    version: &'a str,
+    tls: bool,
+    client: &'static str,
+    report_base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cert_pem: Option<String>,
+}
+
 fn run(
     url: &str,    key: &str,
     name: &str,
@@ -108,21 +130,23 @@ fn run(
 ) {
     // 不带 mcVersion：那个字段在服务端是"这台机器承载的 Minecraft 版本"，
     // 由管理员填；客户端只知道自己的版本号，拿它去覆盖会把 ERP 的版本列写脏。
-    let mut value = serde_json::json!({
-        "name": name,
-        "ip": ip,
-        "port": port,
-        "version": version,
-        "tls": tls,
-        "client": "cloud-stream",
+    let (cert_sha256, cert_pem) = match cert {
+        Some(c) => (Some(c.sha256), Some(c.pem)),
+        None => (None, None),
+    };
+    let body = serde_json::to_string(&ReportBody {
+        name,
+        ip,
+        port,
+        version,
+        tls,
+        client: "cloud-stream",
         // WebGame 用这个基址拼客户端包下载 URL，不再需要全局 base-url。
-        "report_base": url_base(url),
-    });
-    if let Some(c) = cert {
-        value["cert_sha256"] = serde_json::Value::String(c.sha256);
-        value["cert_pem"] = serde_json::Value::String(c.pem);
-    }
-    let body = value.to_string();
+        report_base: url_base(url),
+        cert_sha256,
+        cert_pem,
+    })
+    .unwrap_or_else(|_| "{}".to_owned());
 
     for attempt in 1..=RETRIES {
         match post_json(url, key, &body) {

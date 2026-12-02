@@ -51,6 +51,7 @@ pub mod kiosk;
 pub mod ops;
 pub mod pipeline;
 pub mod platform;
+pub mod provisioning;
 pub mod run;
 pub mod report;
 pub mod security;
