@@ -38,19 +38,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 留着它们不是为了"兼容"，是因为 `.128` 上现在跑的正是其中一个，而"升级服务
 /// 之后游戏起不来"是最不该发生的事。放在 [`Origin::Legacy`]，任何其它来源都能
 /// 顶掉它。
-const LEGACY_HOMES: &[&str] = &[r"C:\mc\jre8", r"C:\dev\jdk8\jdk8u504-b01"];
+/// 历史遗留的固定路径（Windows 上就是 `.128` 那两台机器的 JDK 位置）。
+fn legacy_homes() -> &'static [&'static str] {
+    super::platform::legacy_homes()
+}
 
-/// 系统上的 JDK 发行商安装根。每个根下面的一级子目录是一个 JRE 根。
-const VENDOR_ROOTS: &[&str] = &[
-    r"Java",
-    r"Eclipse Adoptium",
-    r"Microsoft",
-    r"Zulu",
-    r"BellSoft",
-    r"Amazon Corretto",
-    r"AdoptOpenJDK",
-    r"Semeru",
-];
+/// 系统上的 JDK 发行商安装根；Linux 上是 `/usr/lib/jvm` 这一类。
+fn vendor_roots() -> &'static [&'static str] {
+    super::platform::vendor_roots()
+}
 
 /// 候选 JRE 的来源。数值越小优先级越高。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +128,7 @@ pub fn select(
     let cands = discover(paths, client);
     if cands.is_empty() {
         return Err(format!(
-            "找不到任何 JRE；扫过 {}。把 JRE 放进 {} 下（任一子目录，里面要有 bin\\javaw.exe），\
+            "找不到任何 JRE；扫过 {}。把 JRE 放进 {} 下（任一子目录，里面要有 bin\\javaw.exe（Linux 上是 bin/java）），\
              或在实例里写 java.path",
             searched_roots(paths, client).join("、"),
             paths.runtime().join("jre").display()
@@ -305,7 +301,7 @@ pub fn discover(paths: &Paths, client: &Path) -> Vec<Candidate> {
     // 3) 系统安装目录。厂商的目录名各不相同，但都是"根下的一级子目录是一个 JRE"。
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
         let Ok(base) = std::env::var(var) else { continue };
-        for vendor in VENDOR_ROOTS {
+        for vendor in vendor_roots() {
             let root = Path::new(&base).join(vendor);
             for home in walk_homes(&root, 2) {
                 push(&mut out, &mut seen, home, Origin::Installed, root.display().to_string());
@@ -321,7 +317,7 @@ pub fn discover(paths: &Paths, client: &Path) -> Vec<Candidate> {
     }
 
     // 5) 历史遗留。最后才看 —— 它们存在的原因只是"以前就是这么配的"。
-    for p in LEGACY_HOMES {
+    for p in legacy_homes() {
         push(&mut out, &mut seen, PathBuf::from(p), Origin::Legacy, (*p).to_owned());
     }
 
@@ -333,13 +329,13 @@ fn searched_roots(paths: &Paths, client: &Path) -> Vec<String> {
     v.push("JAVA_HOME".to_owned());
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Ok(base) = std::env::var(var) {
-            for vendor in VENDOR_ROOTS {
+            for vendor in vendor_roots() {
                 v.push(Path::new(&base).join(vendor).display().to_string());
             }
         }
     }
     v.push(client.join("runtime").display().to_string());
-    v.extend(LEGACY_HOMES.iter().map(|s| (*s).to_owned()));
+    v.extend(legacy_homes().iter().map(|s| (*s).to_owned()));
     v
 }
 
@@ -391,16 +387,7 @@ fn walk_into(out: &mut Vec<PathBuf>, dir: &Path, depth: usize) {
 }
 
 fn javaw_in(home: &Path) -> Option<PathBuf> {
-    let bin = home.join("bin");
-    let w = bin.join("javaw.exe");
-    if w.is_file() {
-        return Some(w);
-    }
-    let j = bin.join("java.exe");
-    if j.is_file() {
-        return Some(j);
-    }
-    None
+    super::platform::java_exe(home)
 }
 
 /// exe 路径 → JRE 根（`…\bin\javaw.exe` → `…`）。
@@ -453,10 +440,7 @@ pub fn major_of(v: &str) -> Option<u32> {
 /// `bin` 目录）。`CREATE_NO_WINDOW` 是必需的：这个进程是 GUI 子系统，带出来的
 /// 控制台子进程会在玩家屏幕上闪一下黑框。
 fn spawn_major(home: &Path) -> Option<u32> {
-    let exe = home.join("bin").join("java.exe");
-    if !exe.is_file() {
-        return None;
-    }
+    let exe = super::platform::java_exe(home)?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("-version")
         .stdin(std::process::Stdio::null())

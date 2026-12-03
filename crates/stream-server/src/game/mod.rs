@@ -45,8 +45,11 @@ use serde_json::Value;
 use crate::config::Config;
 
 pub mod host;
+#[cfg(not(windows))]
+mod focus;
 mod java;
 mod natives;
+mod platform;
 mod template;
 mod zipmin;
 
@@ -826,7 +829,7 @@ fn build_classpath(
             .map(str::to_owned)
             .or_else(|| lib.get("name").and_then(Value::as_str).and_then(name_to_path));
         let Some(rel) = rel else { continue };
-        let full = lib_root.join(rel.replace('/', r"\"));
+        let full = lib_root.join(rel.replace('/', platform::MAVEN_SEP));
         if full.is_file() {
             // 同一个 jar 在这份 json 里出现两次（`text2speech` 就是），完全相同的
             // 路径进两次 classpath 没有语义，只会让 `-cp` 变长、让"扫了几个 jar"
@@ -1075,7 +1078,7 @@ impl InstanceSpec {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
-            .join(";");
+            .join(&platform::PATH_LIST_SEP.to_string());
 
         // ---- natives：按 json 的 `natives` 段解到 runtime，客户端目录保持只读 ----
         let lib_root = client.join("libraries");
@@ -1121,7 +1124,7 @@ impl InstanceSpec {
             .set("launcher_name", "stream-server")
             .set("launcher_version", env!("CARGO_PKG_VERSION"))
             .set("classpath", cp_joined.clone())
-            .set("classpath_separator", ";")
+            .set("classpath_separator", platform::PATH_LIST_SEP.to_string())
             .set("library_directory", lib_root.to_string_lossy().into_owned())
             .set(
                 "primary_jar",

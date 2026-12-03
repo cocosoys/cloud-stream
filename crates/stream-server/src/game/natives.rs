@@ -37,13 +37,13 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// `-Djava.library.path` 的值。Windows 的分隔符是 `;`。
+    /// `-Djava.library.path` 的值。Windows 用 `;`，Unix 用 `:`。
     pub fn library_path(&self) -> String {
         self.dirs
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
-            .join(";")
+            .join(&super::platform::PATH_LIST_SEP.to_string())
     }
 
     /// 一行摘要（`--print-game` 与启动日志共用）。
@@ -74,7 +74,7 @@ pub fn prepare(
     let mut out = Outcome::default();
 
     for lib in libs {
-        let Some(classifier) = windows_classifier(lib) else { continue };
+        let Some(classifier) = os_classifier(lib) else { continue };
         let Some(jar) = natives_jar(lib_root, lib, &classifier) else {
             out.notes.push(format!(
                 "{} 的 natives（{classifier}）在 libraries 里找不到，跳过",
@@ -108,8 +108,10 @@ fn file_name(p: &Path) -> String {
 /// 老 json（1.12 及以前）写的是固定的 `natives-windows`；新一些的会写
 /// `natives-windows-${arch}`，而 vanilla 把 `${arch}` 填成 `32`/`64` —— 这里填 64，
 /// 因为整个产品只跑 x86_64（`rules` 的判据也是这么写的）。
-fn windows_classifier(lib: &Value) -> Option<String> {
-    let raw = lib.pointer("/natives/windows").and_then(Value::as_str)?;
+fn os_classifier(lib: &Value) -> Option<String> {
+    let raw = lib
+        .pointer(&format!("/natives/{}", super::platform::NATIVES_OS))
+        .and_then(Value::as_str)?;
     let name = raw.replace("${arch}", "64");
     if name.trim().is_empty() {
         None
@@ -126,7 +128,8 @@ fn natives_jar(lib_root: &Path, lib: &Value, classifier: &str) -> Option<PathBuf
         .and_then(|c| c.get("path"))
         .and_then(Value::as_str);
     let rel = match by_path {
-        Some(p) => p.replace('/', "\\"),
+        // json 里一律是 `/`；目标平台的分隔符由 platform 决定（Windows `\`，Unix `/`）。
+        Some(p) => p.replace('/', super::platform::MAVEN_SEP),
         None => {
             let name = lib.get("name").and_then(Value::as_str)?;
             maven_path(name, classifier)?
@@ -141,24 +144,26 @@ fn natives_jar(lib_root: &Path, lib: &Value, classifier: &str) -> Option<PathBuf
 }
 
 /// `group:artifact:version` + classifier →
-/// `group\artifact\version\artifact-version-classifier.jar`
+/// `group/artifact/version/artifact-version-classifier.jar`（Windows 上是反斜杠）。
 fn maven_path(name: &str, classifier: &str) -> Option<String> {
     let mut parts = name.split(':');
     let g = parts.next()?;
     let a = parts.next()?;
     let v = parts.next()?;
     // 四段（`g:a:v:classifier`）已经带了 classifier，不重复拼。
-    let existing = parts.next();
-    let cls = existing.unwrap_or(classifier);
-    Some(format!(
-        "{}\\{}\\{}\\{}-{}-{}.jar",
-        g.replace('.', "\\"),
-        a,
-        v,
-        a,
-        v,
-        cls
-    ))
+    let cls = parts.next().unwrap_or(classifier);
+    let sep = super::platform::MAVEN_SEP;
+    let mut out = String::new();
+    for part in g.split('.') {
+        out.push_str(part);
+        out.push_str(sep);
+    }
+    out.push_str(a);
+    out.push_str(sep);
+    out.push_str(v);
+    out.push_str(sep);
+    out.push_str(&format!("{a}-{v}-{cls}.jar"));
+    Some(out)
 }
 
 /// `extract.exclude` 的前缀列表。缺省是 `META-INF/`（vanilla 的默认）。
@@ -198,7 +203,10 @@ fn extract(jar: &Path, dest: &Path, exclude: &[String], out: &mut Outcome) -> Re
             out.notes.push(format!("{}：条目 {name} 的路径可疑，跳过", file_name(jar)));
             continue;
         }
-        let target = dest.join(name.replace('/', "\\"));
+        // 解包落盘用的是**本机**路径分隔符：Windows 是 `\\`，Linux 是 `/`。
+        // 早先这里写死 `\\`，Linux 上会把 `libopenal.so` 落成 `libopenal64.so`
+        // 这种反斜杠文件名，`-Djava.library.path` 永远找不到。
+        let target = dest.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Ok(meta) = std::fs::metadata(&target) {
             if meta.len() == entry.uncomp_size {
                 skipped += 1;
@@ -249,13 +257,14 @@ mod tests {
             maven_path("org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209", "natives-windows")
                 .as_deref(),
             Some(
-                r"org\lwjgl\lwjgl\lwjgl-platform\2.9.4-nightly-20150209\lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar"
+                ["org","lwjgl","lwjgl","lwjgl-platform","2.9.4-nightly-20150209","lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar"]
+                    .join(super::super::platform::MAVEN_SEP)
             )
         );
         // 名字里已经带 classifier 时不重复拼。
         assert_eq!(
             maven_path("a.b:c:1:natives-windows", "natives-windows").as_deref(),
-            Some(r"a\b\c\1\c-1-natives-windows.jar")
+            Some(["a","b","c","1","c-1-natives-windows.jar"].join(super::super::platform::MAVEN_SEP))
         );
     }
 

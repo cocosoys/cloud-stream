@@ -195,7 +195,7 @@ pub fn pipeline(status: &str) -> String {
 /// exactly why the old panel showed "encoder unavailable / capture unavailable".
 pub fn stream_info(info: &StreamInfo) -> String {
     let mut data = json!({
-        "backend": "windows",
+        "backend": crate::platform::host::HOST_BACKEND,
         "capture": info.capture,
         "is_gdi": info.is_gdi,
         "zero_copy": false,

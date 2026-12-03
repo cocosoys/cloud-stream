@@ -1,0 +1,17 @@
+# 双平台可复现的前提（M1）。
+#
+# 为什么必须钉这一行：workspace 根 `Cargo.toml` 把 webrtc 钉在 0.13，注释写的是
+# 「>=0.14 要 rustc >=1.87，本工具链是 1.75」。在此之前仓库里**没有**这个文件，
+# 意味着两台机器各自漂移：Windows 上编得过，Linux 上一装新版 rustc 就会被迫升
+# webrtc，然后 sdp / webrtc-util 连锁改代码 —— 一次平台移植会变成一次依赖升级。
+#
+# 钉住的版本与 SERVER001 实测一致：rustc 1.75.0 (82e1608df 2023-12-21)。
+# 改动这里之前先确认 webrtc pin 是否也要跟着动。
+# 通道写 "1.75" 而不是 "1.75.0"：rustup 把 "1.75" 解析成已安装的
+# `1.75-x86_64-pc-windows-msvc`（SERVER001 的 default 就是这个，rustc 1.75.0/82e1608df），
+# 而写 "1.75.0" 会让 rustup 认为需要一个叫 `1.75.0-<host>` 的**独立工具链**，
+# 于是联网去装；网慢时 cargo 会静默卡死（实测卡了 20 分钟，只烧了 9 秒 CPU），
+# 中途断掉还会留下 bin/ 里没有 rustc.exe 的半残目录。
+[toolchain]
+channel = "1.75"
+profile = "minimal"

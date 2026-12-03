@@ -12,7 +12,26 @@ description = "可视化控制台：把安装/卸载/更新/修改四个动作�
 # 它和服务端处在同一层：一个动作后端（`stream-server.exe --ops ...`），一个
 # 安装后端（这个 exe 的 `--install` / `--uninstall` / `--inbound`），窗口只是
 # 这两个后端的一个消费者。没有第二套实现。
+#
+# 双平台策略（M1）：
+# - 这个 crate **当前只产出 Windows 的 GUI 壳**，图形窗口原样保留不动。
+# - Linux 的 L2 控制台安装器是**同一个 crate 的另一个 bin**（`--install` 后端
+#   共用，`main.rs` 那套 Win32 窗口不参与），所以平台依赖必须按 target 分开，
+#   否则 Linux 目标连依赖解析都过不去。见 Cargo.toml 末尾的 target 表。
 [dependencies]
+# 只用来读 `--ops config-get --ops-json`：配置表单要知道每个键现在是什么、
+# 接受什么范围，而这两件事只有服务端那份类型表说了算。仍然没有第二套实现 ——
+# 校验和写入统统在 `--ops config-set` 里。
+serde_json = "1.0"
+# 内嵌安装包：整包 24 MB，其中前端 2006 个文件。不压缩的话分发物就是一个
+# 24 MB 的 exe；gzip 之后约 9 MB（前端大多是 JS，压缩率很高）。
+#
+# 选 flate2 的理由和 `toml` 一样：它已经在 workspace 的 lock 里（stream-server
+# 用它做 PNG），本机 registry 缓存里有，所以这个依赖不新增任何下载、不引入新的
+# 传递依赖树。
+flate2 = "1.0"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
@@ -44,17 +63,6 @@ windows-sys = { version = "0.52", features = [
     # 然后被判成失败（见 `sys::decode` 的注释）。
     "Win32_Globalization",
 ] }
-# 只用来读 `--ops config-get --ops-json`：配置表单要知道每个键现在是什么、
-# 接受什么范围，而这两件事只有服务端那份类型表说了算。仍然没有第二套实现 ——
-# 校验和写入统统在 `--ops config-set` 里。
-serde_json = "1.0"
-# 内嵌安装包：整包 24 MB，其中前端 2006 个文件。不压缩的话分发物就是一个
-# 24 MB 的 exe；gzip 之后约 9 MB（前端大多是 JS，压缩率很高）。
-#
-# 选 flate2 的理由和 `toml` 一样：它已经在 workspace 的 lock 里（stream-server
-# 用它做 PNG），本机 registry 缓存里有，所以这个依赖不新增任何下载、不引入新的
-# 传递依赖树。
-flate2 = "1.0"
 
 # build.rs 也要它：归档在构建期就被压好了（那时代价是零，运行时解压一次）。
 [build-dependencies]

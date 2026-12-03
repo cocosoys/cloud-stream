@@ -31,6 +31,12 @@ fn main() {
 /// `/MANIFEST:EMBED` + `/MANIFESTINPUT:` 是 MSVC 链接器自带的路，不额外引入
 /// 构建依赖（比如往 PE 里塞资源的 crate）。
 fn embed_manifest() {
+    // 清单是 PE 资源，只有 MSVC 链接器认识 `/MANIFEST:EMBED`。Linux 目标上如果
+    // 照发这两个参数，`cc` 会把它们当成两个库名：`cannot find /MANIFEST:EMBED`
+    // —— 一个看起来像"缺文件"、其实是"发错平台"的错误。
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     println!("cargo:rerun-if-changed=stream-setting.manifest");
     // 用 `current_dir` 而不是 `canonicalize`：后者在 Windows 上返回
     // `\\?\C:\...` 这种扩展长度路径，而 link.exe 打不开它（LNK1104，看起来

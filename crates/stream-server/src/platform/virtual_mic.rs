@@ -550,3 +550,17 @@ mod tests {
         assert!(t.note.contains("没有这个设备"), "note was {:?}", t.note);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Linux：端点枚举（M1 空实现，M5 接 PulseAudio/ALSA）
+// ---------------------------------------------------------------------------
+
+#[cfg(not(windows))]
+pub fn probe() -> Endpoints {
+    Endpoints {
+        render: Vec::new(),
+        capture: Vec::new(),
+        default_render: None,
+        parsec_driver: false,
+    }
+}

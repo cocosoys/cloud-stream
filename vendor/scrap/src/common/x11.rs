@@ -20,12 +20,15 @@ impl Capturer {
 }
 
 impl TraitCapturer for Capturer {
-    fn frame<'a>(&'a mut self, _timeout: Duration) -> io::Result<Frame<'a>> {
+    fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
         let width = self.width();
         let height = self.height();
         let pixfmt = self.0.display().pixfmt();
+        // 原实现把 timeout 丢成 `_timeout`，于是采集线程在静止画面上无限空转
+        // （每次都是整屏 ShmGetImage + memcmp，实测 44% 单核）。现在交给
+        // `frame_wait`：有 XDamage 就等事件，没有就按 timeout 退避。
         Ok(Frame::PixelBuffer(PixelBuffer::new(
-            self.0.frame()?,
+            self.0.frame_wait(timeout)?,
             pixfmt,
             width,
             height,

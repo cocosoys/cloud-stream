@@ -34,6 +34,8 @@
 pub mod guard;
 pub mod hook;
 pub mod policy;
+#[cfg(not(windows))]
+pub mod x11grab;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -208,6 +210,12 @@ pub fn engage(reason: &str) -> Result<Status, String> {
     if boot.hook {
         hook::set_armed(true);
     }
+    // Linux：没有钩子，等价的那层是 X11 被动抓键（见 [`x11grab`] 的模块注释）。
+    #[cfg(not(windows))]
+    if let Err(err) = x11grab::engage() {
+        // 与策略层失败同一个口径：抓不到只是少一层，不是"拒绝上锁"。
+        log::warn!("kiosk: X11 抓键失败，继续用注入端过滤：{err}");
+    }
     ARMED.store(true, Ordering::Relaxed);
     let now = crate::game::now_unix();
     SINCE.store(now, Ordering::Relaxed);
@@ -220,6 +228,9 @@ pub fn engage(reason: &str) -> Result<Status, String> {
 pub fn disarm(reason: &str) -> Result<Status, String> {
     let was = ARMED.swap(false, Ordering::Relaxed);
     SINCE.store(0, Ordering::Relaxed);
+
+    #[cfg(not(windows))]
+    x11grab::release();
 
     // 顺序与上锁相反：先还原注册表（它对桌面的影响最大），再撤钩子与过滤。
     // 每一层独立成败 —— 一层失败不能让后面的层留在锁着的状态。

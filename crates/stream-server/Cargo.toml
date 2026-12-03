@@ -11,10 +11,31 @@ description = "Stage1: RustDesk-style WebRTC streamer bridged to the selkies-web
 #   do NOT pin a second git URL here.
 # - sysinfo / anyhow / log / flexi_logger / bytes / serde_json are taken through hbb_common
 #   re-exports; do not add a second copy.
+#
+# 平台策略（M1，双平台改造第一步）：
+# - **跨平台**依赖写在本表，两个 target 都编译。
+# - **Windows 专属**依赖写在文件末尾的 `[target.'cfg(windows)'.dependencies]`。
+#   它们以前是无条件依赖，导致 Linux 目标在**依赖解析阶段**就失败（`windows`
+#   0.52 经 `windows-targets` 引到按架构命名的导入库 windows_x86_64_gnu/msvc）。
+#   隔离之后，Linux 侧的报错才从"依赖树装不起来"变成"源码里 83 处 Win32
+#   符号未定义"——后者才是可以按文件施工的清单。
+# - 平台内**可选能力**才用 cargo feature；平台本身只用 target cfg，不用 feature
+#   （feature 是加法语义，`--all-features` 会把两套后端同时打开）。
 
 [dependencies]
 hbb_common = { path = "../../vendor/hbb_common", features = ["webrtc"], default-features = false }
-scrap = { path = "../../vendor/scrap" }
+# scrap 的 build.rs 在 `main()` 里**无条件**探测 libyuv 与 libvpx：
+#   find_package("libyuv"); gen_vcpkg_package("libvpx", ...); gen_vcpkg_package("libyuv", ...)
+# 而 `find_package` 只在 `cfg!(all(target_os = "linux", feature = "linux-pkg-config"))`
+# 成立时才走 pkg-config，否则走 vcpkg → homebrew → panic。Linux 上实测原文：
+#   thread 'main' panicked at vendor/scrap/build.rs:82:9:
+#   Couldn't find VCPKG_ROOT, also can't fallback to homebrew because it's only for macos aarch64.
+# 所以 Linux 侧必须打开这个 feature，让 libvpx/libyuv 走系统包（vpx / libyuv）。
+# 在 Windows 上无副作用：build.rs 里判的是**构建脚本自身**的平台，本仓库各平台
+# 原生编译（host == target），Windows 上照旧走 vcpkg。
+# 注意：libyuv/libvpx 是 C 库，Linux 构建机需要 libvpx-dev / libyuv-dev，
+# 且 bindgen 需要 libclang——这不是"纯 Rust 依赖"。
+scrap = { path = "../../vendor/scrap", features = ["linux-pkg-config"] }
 base = { path = "../../vendor/base" }
 webrtc = "0.13.0"
 
@@ -51,6 +72,29 @@ rustls-pki-types = "1.11"
 rcgen = "0.13"
 # 只用来读已有证书的 SAN/有效期，判断"这张证书还能不能代表本机"。
 x509-parser = "0.16"
+
+# PNG/base64 这两个 flate2/base64 是跨平台的（编码、光标图、剪贴板 chunk）。
+# 以前注释里写"versions already in the workspace lock"，这条仍然成立。
+flate2 = "1.0"
+# #55: clipboard uplink chunks arrive base64-encoded (clipboard-worker-bridge).
+base64 = "0.22"
+# kiosk 解锁口令的哈希（`--kiosk-hash` / `kiosk_password`）。0.10.8 已经在
+# workspace lock 里（rustls 的传递依赖），所以这一行不新增任何下载。
+# 用它而不是 bcrypt/argon2：那两个要新 crate，而这里防的是"配置文件被看见"，
+# 不是"离线爆破"—— 后者需要的是权限管理，不是更慢的哈希。
+sha2 = "0.10"
+
+# #77 audio: Opus encoder for the game-sound downlink and decoder for the mic
+# uplink. 跨平台：Windows 侧链接本地手编的静态库（`C:\dev\opus-static`，v1.5.2，
+# 因为 vcpkg 不接受本机的 BuildTools-only VS）；Linux 侧走 audiopus_sys 的
+# pkg-config 分支，需要 `libopus-dev`（Ubuntu jammy 是 1.3.1，链接可过，但 1.4+
+# 的新 API 在 Linux 上不可用）。See docs/stage3-audio-design.md section 3.2.
+audiopus = "0.2"
+
+# ───────────────────────── 平台专属依赖 ─────────────────────────
+# 只有 Windows 目标才拉这两棵树。放在这里而不是上面，是 M1 的核心改动。
+
+[target.'cfg(windows)'.dependencies]
 
 # #51 cursor: Windows cursor capture (C1) + minimal PNG/base64 for the
 # frontend cursor message (C2). Versions already in the workspace lock
@@ -93,19 +137,7 @@ windows-sys = { version = "0.52", features = [
     # 机器上被策略拦掉时整段就没了，而这一段存在的意义就是对比。
     "Win32_System_Registry",
 ] }
-flate2 = "1.0"
-# #55: clipboard uplink chunks arrive base64-encoded (clipboard-worker-bridge).
-base64 = "0.22"
-# kiosk 解锁口令的哈希（`--kiosk-hash` / `kiosk_password`）。0.10.8 已经在
-# workspace lock 里（rustls 的传递依赖），所以这一行不新增任何下载。
-# 用它而不是 bcrypt/argon2：那两个要新 crate，而这里防的是"配置文件被看见"，
-# 不是"离线爆破"—— 后者需要的是权限管理，不是更慢的哈希。
-sha2 = "0.10"
-# #77 audio: Opus encoder for the game-sound downlink and decoder for the mic
-# uplink. Links the locally built static libopus (`C:\dev\opus-static`, built
-# from xiph/opus v1.5.2 because vcpkg refuses this machine's BuildTools-only
-# VS install). See docs/stage3-audio-design.md section 3.2.
-audiopus = "0.2"
+
 # #77 audio capture: WASAPI loopback. `windows-sys` 0.52 ships the Media::Audio
 # constants but no COM interface methods, and the `wasapi` wrapper needs
 # edition2024 (this toolchain is rustc 1.75), so the COM surface comes from the

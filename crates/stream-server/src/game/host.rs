@@ -86,6 +86,12 @@ pub struct Status {
     pub window: Option<WindowInfo>,
 }
 
+/// Linux 上那个"把焦点钉在游戏窗口"的看守；Windows 由系统管焦点，占位为空。
+#[cfg(not(windows))]
+type Keeper = super::focus::Keeper;
+#[cfg(windows)]
+type Keeper = ();
+
 struct Inner {
     child: Option<Child>,
     started_at: Option<Instant>,
@@ -94,6 +100,8 @@ struct Inner {
     /// 上一次启动算出来的窗口尺寸。`status()` 拿不到 `Config`（它只是个读接口），
     /// 所以把"启动时定下的尺寸"记在这里，而不是每次去猜一个默认值。
     size: (u32, u32),
+    /// Linux 的窗口焦点看守（见 [`super::focus`]）。
+    focus_keeper: Option<Keeper>,
 }
 
 /// 单实例的游戏托管。由 `app` 创建一次，HTTP 控制端点共享。
@@ -121,6 +129,7 @@ impl GameHost {
                 last_exit: None,
                 restarts: 0,
                 size: (0, 0),
+                focus_keeper: None,
             }),
         }))
     }
@@ -195,18 +204,27 @@ impl GameHost {
         }
 
         let args = plan.args();
-        let child = Command::new(&plan.java)
-            .args(&args)
+        let mut cmd = Command::new(&plan.java);
+        cmd.args(&args)
             .current_dir(&plan.cwd)
             // 子进程的 stdio 全部指向 NUL：游戏自己写 logs\latest.log，而父进程
             // 是 GUI 子系统，把句柄传下去只会多一条没人读的管道。
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // Windows：无控制台窗口；Unix：独立进程组（见 platform::configure_child）。
+        super::platform::configure_child(&mut cmd);
+        let child = cmd
             .spawn()
-            .map_err(|e| format!("启动 javaw 失败（{}）：{e}", plan.java.display()))?;
+            .map_err(|e| format!("启动游戏进程失败（{}）：{e}", plan.java.display()))?;
 
         log::info!("game: started {} pid={}", self.id, child.id());
+        // Linux 没有窗管：谁来给游戏窗口焦点？见 `game::focus` 的模块注释。
+        #[cfg(not(windows))]
+        let focus_keeper = super::focus::watch("Minecraft");
+        #[cfg(windows)]
+        let focus_keeper = ();
+        guard.focus_keeper = Some(focus_keeper);
         guard.child = Some(child);
         guard.started_at = Some(Instant::now());
         guard.last_exit = None;
@@ -227,9 +245,20 @@ impl GameHost {
             match guard.child.take() {
                 Some(child) => {
                     let pid = child.id();
+                    // 进程要停了，看守先撤：留着它每秒去戳一个不存在的窗口没意义。
+                    #[cfg(not(windows))]
+                    if let Some(k) = guard.focus_keeper.take() {
+                        k.stop();
+                    }
                     (child, pid)
                 }
-                None => return Err("游戏没有在跑".to_owned()),
+                None => {
+                    #[cfg(not(windows))]
+                    {
+                        guard.focus_keeper = None;
+                    }
+                    return Err("游戏没有在跑".to_owned());
+                }
             }
         };
 
@@ -238,6 +267,13 @@ impl GameHost {
         let mut polite = false;
         if let Some(hwnd) = hwnd {
             polite = post_close(hwnd);
+        }
+        // Unix 上没有窗口可关，等价动作是 SIGTERM：JVM 会跑 shutdown hook。
+        // 注意 MC 1.12.2 的客户端不在这里存世界，所以它只是"敲一下门"，
+        // 宽限期到了照样要 SIGKILL —— 与 Windows 的 WM_CLOSE 同义。
+        #[cfg(not(windows))]
+        {
+            polite = super::platform::request_stop(pid);
         }
         log::info!(
             "game: stop requested pid={} window={:?} wm_close={} grace={}s",

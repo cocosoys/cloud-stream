@@ -56,14 +56,28 @@
 //! The shared statistics behind the gate use a `std::sync::Mutex` so the blocking
 //! worker can update counters without crossing an await.
 
+// 双平台切开（M1）：Windows 实现原样保留在 audio_win.rs，Linux 走同签名空实现。
+#[cfg(windows)]
+#[path = "audio_win.rs"]
+pub mod audio;
+#[cfg(not(windows))]
+#[path = "audio_linux.rs"]
 pub mod audio;
 pub mod avsync;
 pub mod capture;
 pub mod codec;
+// 双平台切开（M1）：Windows 实现原样保留在 cursor_win.rs，Linux 走同签名空实现。
+// Windows 源码零改动——这是「行为不变」最硬的保证。
+#[cfg(windows)]
+#[path = "cursor_win.rs"]
+pub mod cursor;
+#[cfg(not(windows))]
+#[path = "cursor_linux.rs"]
 pub mod cursor;
 pub mod encoder;
 pub mod fanout;
 pub mod png;
+pub mod pixel;
 pub mod qos;
 pub mod raw;
 pub mod sample_map;
@@ -92,7 +106,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bytes::Bytes;
 use log;
-use scrap::{convert_to_yuv, EncodeInput, PixelBuffer};
+use scrap::{convert_to_yuv, EncodeInput};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
@@ -1597,7 +1611,7 @@ fn run_inner_beat(
                     let mut yuv_target = yuvfmt.clone();
                     yuv_target.w = tw as usize;
                     yuv_target.h = th as usize;
-                    let pb = PixelBuffer::with_BGRA(&cursor_buf, tw as usize, th as usize);
+                    let pb = pixel::bgra(&cursor_buf, tw as usize, th as usize);
                     match convert_to_yuv(&pb, yuv_target, &mut yuv, &mut mid_data) {
                         Ok(()) => {
                             // Same invariant as the new-frame path: `last_yuv`
@@ -1780,7 +1794,7 @@ fn run_inner_beat(
                     cursor.as_ref(),
                 );
             }
-            let scaled_pb = PixelBuffer::with_BGRA(&scaled_buf, tw as usize, th as usize);
+            let scaled_pb = pixel::bgra(&scaled_buf, tw as usize, th as usize);
             convert_to_yuv(&scaled_pb, yuv_target, &mut yuv, &mut mid_data)
         } else {
             // Same as the scaled branch: snapshot first, then paint the copy we
@@ -1799,7 +1813,7 @@ fn run_inner_beat(
                 );
             }
             let pb_view =
-                PixelBuffer::with_BGRA(&captured.data, src_w as usize, src_h as usize);
+                pixel::bgra(&captured.data, src_w as usize, src_h as usize);
             convert_to_yuv(&pb_view, yuv_target, &mut yuv, &mut mid_data)
         };
         conv_sum += conv_start.elapsed().as_secs_f64() * 1000.0;

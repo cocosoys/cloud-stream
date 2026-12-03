@@ -71,6 +71,37 @@ fn ordered_displays() -> anyhow::Result<Vec<Display>> {
     Ok(displays)
 }
 
+/// Display name as it should be shown to a human and to the page.
+///
+/// Linux 上 `Display::name()` 取的是 RandR monitor 的 name atom，Xvfb / Xorg
+/// dummy 这类虚拟显示给的是同一个固定串（实测两块 `-screen` 都叫 `screen`），
+/// 于是 `stream_info` 里"我在看哪块屏"就说不清了。重名时给后来者补 `#<索引>`
+/// 后缀：`screen`、`screen#1`。真机上 `eDP-1` / `HDMI-1` 本来就唯一，不改。
+///
+/// Windows 分支保持原样返回 —— 显示名在那边来自 DXGI，不存在这个问题，也就
+/// 不该让 `stream_info` 的文案跟着变。
+#[cfg(not(windows))]
+fn display_label(displays: &[Display], index: usize) -> String {
+    let name = displays[index].name();
+    // 只给"后来的重名者"加后缀：primary 保持 `screen` 原样，第二块才是
+    // `screen#1`。给 0 号也加 `#0` 会让原来认 `screen` 的调用点多一个分支，
+    // 而 primary 的名字本来就是大家默认的那个。
+    let duplicated = displays
+        .iter()
+        .take(index)
+        .any(|d| d.name() == name);
+    if duplicated {
+        format!("{name}#{index}")
+    } else {
+        name
+    }
+}
+
+#[cfg(windows)]
+fn display_label(displays: &[Display], index: usize) -> String {
+    displays[index].name()
+}
+
 /// One-line description of the display topology, for the startup log.
 ///
 /// Index 0 is the primary by construction (see `ordered_displays`), so the line
@@ -81,7 +112,14 @@ fn topology(displays: &[Display]) -> String {
         .enumerate()
         .map(|(i, d)| {
             let (x, y) = d.origin();
-            format!("{i}:{}x{}@{},{} {}", d.width(), d.height(), x, y, d.name())
+            format!(
+                "{i}:{}x{}@{},{} {}",
+                d.width(),
+                d.height(),
+                x,
+                y,
+                display_label(displays, i)
+            )
         })
         .collect::<Vec<_>>()
         .join(" | ")
@@ -118,17 +156,23 @@ impl CaptureSource {
         // from "the picture is broken", and the numbering (`display2` = index 1
         // = the second output here) is the thing every other layer assumes.
         log::info!("displays: {}", topology(&displays));
+        // 和 topology 行同一套标签，避免日志里写 `screen`、面板里写 `screen#1`。
+        // 必须在 `into_iter()` 之前算好：那一步会把 `displays` 移走。
+        let name = display_label(&displays, index as usize);
         let display = displays.into_iter().nth(index as usize).ok_or_else(|| {
             anyhow::anyhow!("display {index} does not exist ({available} present)")
         })?;
 
         let width = display.width() as u32;
         let height = display.height() as u32;
-        let name = display.name();
 
         let origin = display.origin();
         let capturer = Capturer::new(display)?;
+        // GDI 兜底采集是 DXGI 专有概念，Linux 上没有；Linux 走 X11 后端。
+        #[cfg(windows)]
         let gdi = capturer.is_gdi();
+        #[cfg(not(windows))]
+        let gdi = false;
         log::info!(
             "capture source opened: display {index} {width}x{height} at ({}, {}) gdi={gdi} name={name}",
             origin.0,
@@ -150,16 +194,30 @@ impl CaptureSource {
 
     /// True when the active backend is the GDI fallback; reads the live capturer
     /// so a `set_gdi` switch is reflected immediately in `stream_info`.
+    #[cfg(windows)]
     pub fn is_gdi(&self) -> bool {
         self.capturer.is_gdi()
+    }
+
+    /// Linux：没有 GDI 兜底路径。
+    #[cfg(not(windows))]
+    pub fn is_gdi(&self) -> bool {
+        false
     }
 
     /// Mount the bundled GDI capturer over the DXGI duplication path
     /// (video_service.rs `set_gdi`). Returns the backend flag reported by scrap.
     /// The DXGI object is kept alive; later frames route through GDI first
     /// (`scrap/src/dxgi/mod.rs:527-545`).
+    #[cfg(windows)]
     pub fn set_gdi(&mut self) -> bool {
         self.capturer.set_gdi()
+    }
+
+    /// Linux：切换 GDI 无意义，如实返回 false。
+    #[cfg(not(windows))]
+    pub fn set_gdi(&mut self) -> bool {
+        false
     }
 
     /// Native pixels of the selected display, read once at open time.
