@@ -309,6 +309,25 @@ pub fn discover(paths: &Paths, client: &Path) -> Vec<Candidate> {
         }
     }
 
+    // 3b) Unix：系统 JRE 根（`/usr/lib/jvm`、`/opt/java`…）。
+    //
+    // 上面那段只走 `ProgramFiles`，在 Linux 上是空的；但 Linux 云机镜像里 JDK
+    // 通常装在 `/usr/lib/jvm` 或 `/opt` 下（apt 的 temurin、发行版自带 openjdk）。
+    // 不扫这里，`--print-java` 会永远报 `found: 0 个 JRE`，运维会以为探测坏了。
+    #[cfg(not(windows))]
+    for root_str in vendor_roots() {
+        let root = Path::new(root_str);
+        for home in walk_homes(root, 2) {
+            push(
+                &mut out,
+                &mut seen,
+                home,
+                Origin::Installed,
+                (*root_str).to_owned(),
+            );
+        }
+    }
+
     // 4) 客户端自带的 runtime（官方启动器下载的那种，层级是
     //    `runtime\<component>\<platform>\<component>\bin`）。
     let in_client = client.join("runtime");
@@ -333,6 +352,10 @@ fn searched_roots(paths: &Paths, client: &Path) -> Vec<String> {
                 v.push(Path::new(&base).join(vendor).display().to_string());
             }
         }
+    }
+    #[cfg(not(windows))]
+    for root in vendor_roots() {
+        v.push((*root).to_owned());
     }
     v.push(client.join("runtime").display().to_string());
     v.extend(legacy_homes().iter().map(|s| (*s).to_owned()));

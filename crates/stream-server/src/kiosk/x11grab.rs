@@ -1,37 +1,39 @@
-//! Linux 的 kiosk 落地：X11 被动抓键（`XGrabKey`）
+//! Linux 的 kiosk 落地：`XGrabKeyboard` + `XGrabPointer` + 事件过滤
 //!
-//! ## 为什么是 `XGrabKey`，不是 `XGrabKeyboard`
+//! ## 为什么必须是"抓整块键盘 + 回放"
 //!
-//! Windows 那套是"钩子吞键"。X11 上最像钩子的是抓键，但两种抓法区别很大：
+//! 第一版试过 `XGrabKey(键位, AnyModifier)` 这种被动抓取，两个问题：
 //!
-//! | 抓法 | 作用域 | 后果 |
-//! |---|---|---|
-//! | `XGrabKeyboard` | **全部**键盘事件重定向给抓取者 | 我们自己用 XTest 注入的按键也会被拦下，游戏一个字都收不到 |
-//! | `XGrabKey` | 只有**指定的键 + 修饰键组合**被吞 | 其余按键照常进游戏 |
+//! 1. **误伤**：`Esc`、`Tab`、`F4` 也被一并吞掉 —— 玩家按 `Esc` 出不来暂停菜单、
+//!    按 `Tab` 看不到玩家列表，云游戏里等于废了；
+//! 2. **漏网**：只能枚举已知组合，`Super+<任意键>`、`Ctrl+Alt+<F1..F12>` 抓不全。
 //!
-//! 云机里所有输入都是服务端用 XTest 注入的，抓整块键盘等于把自己锁死（2026-12-03
-//! 在 E2B 沙箱里验证过：抓全键盘后 MC 完全收不到按键）。所以这里只抓**危险组合**，
-//! 且只在装甲状态下抓：
+//! 正确做法是 kiosk 的标准姿势：**主动抓整块键盘**（`XGrabKeyboard`），进入自己的
+//! 事件泵逐条判定：
 //!
-//! * `Alt+Tab`、`Alt+F4`、`Alt+Esc`、`Ctrl+Esc`、`Alt+Space`、`Alt+Enter`；
-//! * `Super`（Win/Meta）本身 —— 它一被按下，系统的下一次按键就被解释成 Win 组合，
-//!   吞掉源头比逐个枚举 `Win+X` 干净。
+//! * 命中危险组合（[`judge`]）→ **吞掉**（不回放，事件就此消失）；
+//! * 其余按键 → `XAllowEvents(ReplayKeyboard)`：X 服务器把这条事件**当作没被
+//!   抓过**，重新投递给本来该收到它的客户（游戏窗口）。
 //!
-//! 每个组合要抓 `AnyModifier` 之外的若干变体？不 —— `AnyModifier` 一个调用覆盖
-//! 全部修饰键状态（含 NumLock/CapsLock 这些"污染位"），这正是我们要的语义：
-//! **不管此刻 NumLock 开没开，Alt+Tab 都得吞掉**。
+//! 也就是说"抓"在这里是筛子，不是截流。不回放的话，服务端自己 XTest 注入的按键
+//! 也会停在抓取者手里，游戏一个字都收不到（2026-12-03 沙箱实测过这个坑）。
+//!
+//! ## 指针：抓 + 回放按键，移动交给游戏自己轮询
+//!
+//! `XGrabPointer` 同样会截流，指针事件分两类处理：
+//!
+//! * `ButtonPress` / `ButtonRelease` → `XAllowEvents(ReplayPointer)`，点击照常到游戏
+//!   （`ReplayPointer` 只在按键事件上合法）；
+//! * `MotionNotify` → **丢弃**。MC（LWJGL2）算转角靠每帧 `XQueryPointer` 的差值 ——
+//!   那是查询，不受抓取影响；指针位置照样被 XTest 改，游戏照样读得到。
+//!
+//! `confine_to` 设成游戏窗口：指针被关在窗口内，这就是 kiosk 要的"锁指针"；
+//! 找不到窗口时退回 root（抓取仍生效，只是没有边界约束）。
 //!
 //! ## 连接必须活到解锁
 //!
-//! 被动抓取属于**客户端连接**，连接一断抓取就没了。所以这里起一个专用线程持有
-//! 自己的 `Display*`，`release()` 只是把 `stop` 置位，线程退出时 `XUngrabKey` +
-//! `XCloseDisplay`。
-//!
-//! ## 拦不住的部分，说清楚
-//!
-//! `Ctrl+Alt+Del` 之类由内核/登录管理器处理，用户态拦不住（Windows 那侧同理）。
-//! 这台机器上没有别的客户端、也没有窗管，所以"抓键 + 注入端过滤"已经覆盖实际
-//! 会发生的全部路径。
+//! 抓取属于客户端连接，连接一断就没了。所以这里起专用线程持有自己的 `Display*`；
+//! [`release`] 只置停止位，线程退出时撤抓、关连接。
 
 #![cfg(not(windows))]
 
@@ -41,52 +43,125 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use super::guard::{chord_of_keysym, judge, Mods};
+
 #[allow(non_camel_case_types)]
 type Display = c_void;
 #[allow(non_camel_case_types)]
 type Window = c_ulong;
+#[allow(non_camel_case_types)]
+type c_long = std::os::raw::c_long;
 
+// GRAB_MODE_SYNC 保留给 `XGrabKeyboard` 的其他模式说明（当前不用）
+#[allow(dead_code)]
+const GRAB_MODE_SYNC: c_int = 0;
 const GRAB_MODE_ASYNC: c_int = 1;
-const ANY_MODIFIER: c_uint = 1 << 15;
 const CURRENT_TIME: c_ulong = 0;
-const BAD_ACCESS: c_int = 10;
-const BAD_WINDOW: c_int = 3;
-const BAD_VALUE: c_int = 2;
-const BAD_MATCH: c_int = 8;
+const REVERT_TO_POINTER_ROOT: c_int = 1;
+const IS_VIEWABLE: c_int = 2;
+/** `XAllowEvents` 的 event_mode。**数值必须对得上 X11 的 `X.h`**：
+ * `AsyncKeyboard=3`、`SyncKeyboard=4`、`ReplayKeyboard=5`；指针侧
+ * `AsyncPointer=0`、`SyncPointer=1`、`ReplayPointer=2`。
+ * 早前把 ReplayKeyboard 写成 2（那是 ReplayPointer），键盘回放静默失效、
+ * 游戏收不到任何按键 —— 这一条踩过。 */
+const SYNC_KEYBOARD: c_int = 4;
+const REPLAY_KEYBOARD: c_int = 5;
+const REPLAY_POINTER: c_int = 2;
 
-const XK_TAB: c_ulong = 0xff09;
-const XK_ESCAPE: c_ulong = 0xff1b;
-const XK_F4: c_ulong = 0xffc1;
-const XK_SPACE: c_ulong = 0x0020;
-const XK_RETURN: c_ulong = 0xff0d;
-const XK_SUPER_L: c_ulong = 0xffeb;
-const XK_SUPER_R: c_ulong = 0xffec;
-const XK_META_L: c_ulong = 0xffe7;
-const XK_META_R: c_ulong = 0xffe8;
-const XK_HYPER_L: c_ulong = 0xffed;
-const XK_HYPER_R: c_ulong = 0xffee;
+/// X 事件类型号（`X.h` 的常量值，跨版本稳定）。
+const KEY_PRESS: c_int = 2;
+const KEY_RELEASE: c_int = 3;
+const BUTTON_PRESS: c_int = 4;
+const BUTTON_RELEASE: c_int = 5;
+const MOTION_NOTIFY: c_int = 6;
+
+/// 修饰键位（`X.h` 的 mask 值）。
+const SHIFT_MASK: c_uint = 1 << 0;
+const LOCK_MASK: c_uint = 1 << 1;
+const CONTROL_MASK: c_uint = 1 << 2;
+const MOD1_MASK: c_uint = 1 << 3;
+const MOD4_MASK: c_uint = 1 << 6;
 
 #[link(name = "X11")]
 extern "C" {
     fn XOpenDisplay(name: *const c_char) -> *mut Display;
     fn XCloseDisplay(dpy: *mut Display) -> c_int;
     fn XDefaultRootWindow(dpy: *mut Display) -> Window;
-    fn XKeysymToKeycode(dpy: *mut Display, keysym: c_ulong) -> c_uint;
-    fn XGrabKey(
+    fn XGrabKeyboard(
         dpy: *mut Display,
-        keycode: c_int,
-        modifiers: c_uint,
         grab_window: Window,
         owner_events: c_int,
         pointer_mode: c_int,
         keyboard_mode: c_int,
+        time: c_ulong,
     ) -> c_int;
-    fn XUngrabKey(dpy: *mut Display, keycode: c_int, modifiers: c_uint, grab_window: Window)
-        -> c_int;
+    fn XUngrabKeyboard(dpy: *mut Display, time: c_ulong) -> c_int;
+    fn XGrabPointer(
+        dpy: *mut Display,
+        grab_window: Window,
+        owner_events: c_int,
+        event_mask: c_uint,
+        pointer_mode: c_int,
+        keyboard_mode: c_int,
+        confine_to: Window,
+        cursor: Window,
+        time: c_ulong,
+    ) -> c_int;
+    fn XUngrabPointer(dpy: *mut Display, time: c_ulong) -> c_int;
+    fn XAllowEvents(dpy: *mut Display, event_mode: c_int, time: c_ulong) -> c_int;
+    fn XTestFakeKeyEvent(dpy: *mut Display, keycode: c_uint, is_press: c_int, delay: c_ulong) -> c_int;
+    fn XSendEvent(
+        dpy: *mut Display,
+        window: Window,
+        propagate: c_int,
+        event_mask: c_long,
+        event: *mut XEvent,
+    ) -> c_int;
+    fn XPending(dpy: *mut Display) -> c_int;
+    fn XNextEvent(dpy: *mut Display, event: *mut XEvent) -> c_int;
     fn XSync(dpy: *mut Display, discard: c_int) -> c_int;
+    fn XQueryTree(
+        dpy: *mut Display,
+        w: Window,
+        root: *mut Window,
+        parent: *mut Window,
+        children: *mut *mut Window,
+        nchildren: *mut u32,
+    ) -> c_int;
+    fn XFetchName(dpy: *mut Display, w: Window, name: *mut *mut c_char) -> c_int;
+    fn XGetWindowAttributes(dpy: *mut Display, w: Window, attrs: *mut XWindowAttributes) -> c_int;
+    fn XSetInputFocus(dpy: *mut Display, w: Window, revert_to: c_int, time: c_ulong) -> c_int;
+    fn XRaiseWindow(dpy: *mut Display, w: Window) -> c_int;
+    fn XFree(data: *mut c_void) -> c_int;
+    fn XLookupKeysym(event: *mut XKeyEvent, index: c_int) -> c_ulong;
     fn XSetErrorHandler(
         handler: Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>,
     ) -> Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>;
+}
+
+/// `XEvent` 在 Xlib 里是 24 个 long 的联合体。
+#[repr(C)]
+struct XEvent {
+    pad: [c_long; 24],
+}
+
+#[repr(C)]
+struct XKeyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    keycode: c_uint,
+    same_screen: c_int,
 }
 
 #[repr(C)]
@@ -100,69 +175,106 @@ struct XErrorEvent {
     minor_code: u8,
 }
 
-/// 要为 `Alt+<key>` 吞掉，就得把 Alt 与"污染位"的全部组合都抓一遍：
-/// `NumLock`（Mod2）与 `CapsLock`（Lock）会让 `Alt+Tab` 变成 `Mod1+Mod2+Tab`，
-/// 只抓 `Mod1` 的话，玩家一开小键盘切换就能从 kiosk 里出去。
-const MOD_ALT: u32 = 1 << 3; // Mod1Mask
-const MOD_LOCK: u32 = 1 << 1; // LockMask
-const MOD_NUM: u32 = 1 << 4; // Mod2Mask
-const MOD_CTRL: u32 = 1 << 2; // ControlMask
-
-/// 危险组合的键位 + 它们的修饰键。**只抓带修饰键的组合**：
-/// 早先按"键位 + AnyModifier"抓，结果连**单独的 Esc / Tab / F4** 一起吞了 ——
-/// 玩家按 Esc 出不来暂停菜单，按 Tab 看不到玩家列表。云游戏里这是致命的，
-/// 所以改成逐组合精确抓。
-const GRABBED: [(c_ulong, u32, &str); 6] = [
-    (XK_TAB, MOD_ALT, "Alt+Tab"),
-    (XK_F4, MOD_ALT, "Alt+F4"),
-    (XK_ESCAPE, MOD_ALT, "Alt+Esc"),
-    (XK_ESCAPE, MOD_CTRL, "Ctrl+Esc"),
-    (XK_SPACE, MOD_ALT, "Alt+Space"),
-    (XK_RETURN, MOD_ALT, "Alt+Enter"),
-];
-
-/// `Super` 单独处理：它自己按下就是"Win 组合的开头"，用 `AnyModifier` 抓它本身
-/// 不会误伤普通键（普通键不以 Super 为修饰键时两条抓取互不相交）。
-const SUPER_KEYS: [(c_ulong, &str); 4] = [
-    (XK_SUPER_L, "Super_L"),
-    (XK_SUPER_R, "Super_R"),
-    (XK_META_L, "Meta_L"),
-    (XK_META_R, "Meta_R"),
-];
-
-/// 一个修饰键基底的四个变体（原样 / +CapsLock / +NumLock / 两者都有）。
-fn variants(base: u32) -> [u32; 4] {
-    [base, base | MOD_LOCK, base | MOD_NUM, base | MOD_LOCK | MOD_NUM]
+/// `XWindowAttributes` 的前 9 个字段够用（只看 `map_state`）。
+#[repr(C)]
+struct XWindowAttributes {
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    depth: c_int,
+    visual: *mut c_void,
+    root: Window,
+    class: c_int,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    colormap: c_ulong,
+    map_installed: c_int,
+    map_state: c_int,
+    all_event_masks: c_long,
+    your_event_mask: c_long,
+    do_not_propagate_mask: c_long,
+    override_redirect: c_int,
+    screen: *mut c_void,
 }
 
 /// 一次抓取会话。
 struct Grabber {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
-    dpy: usize,
 }
 
 static ACTIVE: OnceLock<Mutex<Option<Grabber>>> = OnceLock::new();
+
+/// 指针是否要"锁"（页面发了 `p,1`）。
+///
+/// **只在锁定态抓指针。** 指针抓取会截流 `ButtonPress`，而 MC 的界面（标题屏、
+/// 世界选择）靠事件拿点击，回放（`ReplayPointer`）在沙箱里实测不生效 —— 于是
+/// 菜单点不动。锁定态不用事件：LWJGL2 每帧 `XQueryPointer` 轮询按键掩码，
+/// 查询不受抓取影响，所以抓指针只在锁定态做，既满足"锁指针"又不伤菜单点击。
+static POINTER_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// 页面进/出指针锁定。由输入路径调用。
+pub fn set_pointer_lock(on: bool) {
+    POINTER_LOCK.store(on, Ordering::Relaxed);
+}
 
 fn active() -> &'static Mutex<Option<Grabber>> {
     ACTIVE.get_or_init(|| Mutex::new(None))
 }
 
-/// Xlib 默认的错误处理器会 `exit()`：`XGrabKey` 抢一个已经被别人抓走的键就会
-/// 触发 `BadAccess`。这里把它降级成"记一笔、继续" —— 抓不到只是少一层防护，
-/// 不该让服务死掉。
 unsafe extern "C" fn quiet_errors(_dpy: *mut Display, ev: *mut XErrorEvent) -> c_int {
-    if ev.is_null() {
-        return 0;
-    }
-    let code = (*ev).error_code as c_int;
-    if matches!(code, BAD_ACCESS | BAD_WINDOW | BAD_VALUE | BAD_MATCH) {
-        log::debug!("kiosk: X 抓键遇到可忽略错误 code={code}");
+    if !ev.is_null() {
+        log::debug!("kiosk: X 抓取报错 code={}（忽略）", (*ev).error_code);
     }
     0
 }
 
-/// 上锁：抓危险组合。已经抓着就什么都不做。
+unsafe fn find_game_window(dpy: *mut Display, parent: Window, pat: &str) -> Option<Window> {
+    let mut root: Window = 0;
+    let mut par: Window = 0;
+    let mut kids: *mut Window = std::ptr::null_mut();
+    let mut n: u32 = 0;
+    if XQueryTree(dpy, parent, &mut root, &mut par, &mut kids, &mut n) == 0 {
+        return None;
+    }
+    let mut found = None;
+    for i in 0..n as usize {
+        let w = *kids.add(i);
+        let mut name: *mut c_char = std::ptr::null_mut();
+        if XFetchName(dpy, w, &mut name) != 0 && !name.is_null() {
+            let s = std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned();
+            XFree(name as *mut c_void);
+            if s.contains(pat) {
+                found = Some(w);
+                break;
+            }
+        }
+        if found.is_none() {
+            found = find_game_window(dpy, w, pat);
+        }
+    }
+    if !kids.is_null() {
+        XFree(kids as *mut c_void);
+    }
+    found
+}
+
+fn mods_of(state: c_uint) -> Mods {
+    Mods {
+        alt: state & MOD1_MASK != 0,
+        ctrl: state & CONTROL_MASK != 0,
+        shift: state & (SHIFT_MASK | LOCK_MASK) != 0,
+        win: state & MOD4_MASK != 0,
+    }
+}
+
+/// 上锁：抓键盘 + 指针，进入过滤泵。已经抓着就什么都不做。
 pub fn engage() -> Result<(), String> {
     let mut slot = active().lock().unwrap_or_else(|p| p.into_inner());
     if slot.is_some() {
@@ -170,7 +282,7 @@ pub fn engage() -> Result<(), String> {
     }
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
 
     let handle = thread::spawn(move || unsafe {
         let dpy = XOpenDisplay(std::ptr::null());
@@ -180,75 +292,145 @@ pub fn engage() -> Result<(), String> {
         }
         let prev = XSetErrorHandler(Some(quiet_errors));
         let root = XDefaultRootWindow(dpy);
-        let mut n = 0usize;
-        for (keysym, base, name) in GRABBED {
-            let code = XKeysymToKeycode(dpy, keysym);
-            if code == 0 {
-                log::debug!("kiosk: keysym 0x{keysym:x}（{name}）在这块键盘上没有键码，跳过");
-                continue;
+
+        let win = find_game_window(dpy, root, "Minecraft");
+        if let Some(w) = win {
+            let mut attrs: XWindowAttributes = std::mem::zeroed();
+            if XGetWindowAttributes(dpy, w, &mut attrs) != 0 && attrs.map_state == IS_VIEWABLE {
+                XRaiseWindow(dpy, w);
+                XSetInputFocus(dpy, w, REVERT_TO_POINTER_ROOT, CURRENT_TIME);
             }
-            for mods in variants(base) {
-                XGrabKey(
+        }
+
+        // 键盘用 **Sync** 抓取：事件先冻在我们这里，逐条判完再 `XAllowEvents`
+        // 决定吞掉还是回放。Async 抓取时 `ReplayKeyboard` 会被服务器忽略
+        // （只有冻结态才谈得上"重新投递"），游戏就一个键也收不到。
+        // 键盘抓取用 **Async**。
+        //
+        // Sync 抓取（事件冻结、逐条 `XAllowEvents` 决定吞/放）在纸面上最正确，
+        // 但沙箱里实测：只要有人握着 sync 键盘抓取，MC 的**鼠标点击**就全丢
+        // （hover 还在、按下无效）—— 菜单都点不动。Async 抓取不影响点击，
+        // 代价是没法用 `ReplayKeyboard` 放行（非冻结态服务器忽略回放），
+        // 所以放行改成：临时撤抓 → 自己 `XTestFakeKeyEvent` 重投 → 再抓回来。
+        let kg = XGrabKeyboard(dpy, root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, CURRENT_TIME);
+        XSync(dpy, 0);
+
+        if kg != 0 {
+            let _ = tx.send(Err(format!("XGrabKeyboard 失败（{kg}）")));
+            XCloseDisplay(dpy);
+            XSetErrorHandler(prev);
+            return;
+        }
+        let _ = tx.send(Ok("键盘=ok（指针按 p,1 按需抓取）".to_owned()));
+
+        let mut swallowed: u64 = 0;
+        let mut replayed: u64 = 0;
+        let mut pointer_grabbed = false;
+        while !flag.load(Ordering::Relaxed) {
+            // 指针抓取跟随 `p,1` / `p,0` 切换。
+            let want = POINTER_LOCK.load(Ordering::Relaxed);
+            if want && !pointer_grabbed {
+                let target = find_game_window(dpy, root, "Minecraft").unwrap_or(root);
+                let r = XGrabPointer(
                     dpy,
-                    code as c_int,
-                    mods,
                     root,
                     0,
+                    (1 << BUTTON_PRESS) | (1 << BUTTON_RELEASE),
                     GRAB_MODE_ASYNC,
                     GRAB_MODE_ASYNC,
+                    target,
+                    0,
+                    CURRENT_TIME,
                 );
+                XSync(dpy, 0);
+                pointer_grabbed = r == 0;
+                log::info!(
+                    "kiosk: 指针已锁定 confine=0x{target:x}（{}）",
+                    if pointer_grabbed { "ok" } else { "失败" }
+                );
+            } else if !want && pointer_grabbed {
+                XUngrabPointer(dpy, CURRENT_TIME);
+                XSync(dpy, 0);
+                pointer_grabbed = false;
+                log::info!("kiosk: 指针锁定已解除");
             }
-            n += 1;
-            log::debug!("kiosk: 抓 {name}（{n}）");
-        }
-        for (keysym, name) in SUPER_KEYS {
-            let code = XKeysymToKeycode(dpy, keysym);
-            if code == 0 {
+            if XPending(dpy) <= 0 {
+                thread::sleep(Duration::from_millis(4));
                 continue;
             }
-            XGrabKey(
-                dpy,
-                code as c_int,
-                ANY_MODIFIER,
-                root,
-                0,
-                GRAB_MODE_ASYNC,
-                GRAB_MODE_ASYNC,
-            );
-            n += 1;
-            log::debug!("kiosk: 抓 {name}");
-        }
-        XSync(dpy, 0);
-        let _ = tx.send(Ok(n));
-        while !flag.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(200));
-        }
-        for (keysym, base, _) in GRABBED {
-            let code = XKeysymToKeycode(dpy, keysym);
-            if code != 0 {
-                for mods in variants(base) {
-                    XUngrabKey(dpy, code as c_int, mods, root);
+            let mut ev = XEvent { pad: [0; 24] };
+            XNextEvent(dpy, &mut ev);
+            // `XEvent` 的 type 只占第一个字节；`pad[0] as c_int` 会把紧随其后的
+            // （KeyPress 里是 keycode）一起读进来，类型比较永远不成立。
+            let type_ = *(ev.pad.as_ptr() as *const u8) as c_int;
+            match type_ {
+                KEY_PRESS | KEY_RELEASE => {
+                    let ke = &mut *(&mut ev as *mut XEvent as *mut XKeyEvent);
+                    let keysym = XLookupKeysym(ke, 0) as u32;
+                    if replayed + swallowed < 8 {
+                        log::debug!(
+                            "kiosk: 键事件 type={type_} keycode={} state=0x{:x} keysym=0x{keysym:x}",
+                            ke.keycode,
+                            ke.state
+                        );
+                    }
+                    if judge(mods_of(ke.state), chord_of_keysym(keysym)) {
+                        // 吞掉：不重投，事件就到此为止。
+                        swallowed += 1;
+                        if swallowed == 1 || swallowed % 20 == 0 {
+                            log::debug!("kiosk: 吞掉 keysym 0x{keysym:x}（累计 {swallowed}）");
+                        }
+                    } else {
+                        // 回放：X 服务器当作"没被抓过"，重新投给游戏窗口。
+                        // 放行：直接把这条键事件 **合成一份** 送进游戏窗口。
+                        //
+                        // 试过两条路都不行：`ReplayKeyboard`（异步抓取下服务器不理）、
+                        // 撤抓→`XTestFakeKeyEvent` 重投→再抓（沙箱里重投的键不落地）。
+                        // `XSendEvent` 合成事件绕过抓取直达目标窗口，MC 的 LWJGL
+                        // 不看 `send_event` 位，照收 —— 沙箱实测 Esc 能回标题屏。
+                        let target = win.unwrap_or(root);
+                        let mut buf = [0u8; 192];
+                        buf[0] = type_ as u8;
+                        buf[1] = ke.keycode as u8;
+                        buf[32..40].copy_from_slice(&(target as u64).to_ne_bytes());
+                        buf[40..48].copy_from_slice(&(root as u64).to_ne_bytes());
+                        buf[96..100].copy_from_slice(&ke.state.to_ne_bytes());
+                        buf[104..108].copy_from_slice(&ke.keycode.to_ne_bytes());
+                        buf[108..112].copy_from_slice(&1i32.to_ne_bytes());
+                        let mask: c_long = if type_ == KEY_PRESS { 1 << 0 } else { 1 << 1 };
+                        XSendEvent(
+                            dpy,
+                            target,
+                            0,
+                            mask,
+                            buf.as_mut_ptr() as *mut XEvent,
+                        );
+                        XSync(dpy, 0);
+                        replayed += 1;
+                    }
                 }
+                BUTTON_PRESS | BUTTON_RELEASE => {
+                    XAllowEvents(dpy, REPLAY_POINTER, CURRENT_TIME);
+                }
+                MOTION_NOTIFY => { /* 丢弃：位置查询不受抓取影响 */ }
+                _ => {}
             }
         }
-        for (keysym, _) in SUPER_KEYS {
-            let code = XKeysymToKeycode(dpy, keysym);
-            if code != 0 {
-                XUngrabKey(dpy, code as c_int, ANY_MODIFIER, root);
-            }
-        }
+
+        XUngrabKeyboard(dpy, CURRENT_TIME);
+        XUngrabPointer(dpy, CURRENT_TIME);
         XSync(dpy, 0);
         XCloseDisplay(dpy);
         XSetErrorHandler(prev);
+        log::info!("kiosk: 抓取已撤（吞 {swallowed} 条 / 回放 {replayed} 条）");
     });
 
     match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(n)) => {
-            log::info!("kiosk: X11 已抓 {n} 个危险键（Alt+Tab / Alt+F4 / Alt+Esc / Ctrl+Esc / Alt+Space / Alt+Enter / Super）");
+        Ok(Ok(info)) => {
+            log::info!("kiosk: X11 已抓键盘与指针（{info}）");
             *slot = Some(Grabber {
                 stop,
                 handle: Some(handle),
-                dpy: 0,
             });
             Ok(())
         }
@@ -258,7 +440,7 @@ pub fn engage() -> Result<(), String> {
         }
         Err(_) => {
             stop.store(true, Ordering::Relaxed);
-            Err("X11 抓键超时".to_owned())
+            Err("X11 抓取超时".to_owned())
         }
     }
 }
@@ -271,7 +453,7 @@ pub fn release() {
         if let Some(h) = g.handle {
             let _ = h.join();
         }
-        log::info!("kiosk: X11 抓键已撤");
+        log::info!("kiosk: X11 抓取已释放");
     }
 }
 

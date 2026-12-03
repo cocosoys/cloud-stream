@@ -729,6 +729,9 @@ impl InputSink for WinInputSink {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .locked = true;
+                    // kiosk 开着的话，顺手把 X 指针关进游戏窗口（confine）。
+                    #[cfg(not(windows))]
+                    crate::kiosk::x11grab::set_pointer_lock(true);
                     log::debug!("[linux:input] 指针锁定：m2 改走相对位移");
                 }
                 "0" => {
@@ -736,6 +739,8 @@ impl InputSink for WinInputSink {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .locked = false;
+                    #[cfg(not(windows))]
+                    crate::kiosk::x11grab::set_pointer_lock(false);
                 }
                 other => log::debug!("[linux:input] p 行残缺: {line} ({other:?})"),
             },
