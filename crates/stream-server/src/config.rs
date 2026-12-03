@@ -507,7 +507,16 @@ impl Default for Config {
             tls_key: None,
             // Stage1 decision (design 9.2 #5): file log lands under logs\ relative
             // to the working directory; rotation is deferred to stage4 serviceization.
+            //
+            // Linux 必须用正斜杠：`logs\stream-server.log` 在 POSIX 里是一个**文件名**
+            // 里带反斜杠的路径（反斜杠不是分隔符），`Path::parent()` 返回空串因此
+            // 不会建目录，flexi_logger 的 `start()` 直接失败成
+            // "Log cannot be written, e.g. because the configured output directory
+            // is not accessible" —— 服务端在 Linux 上根本起不来。
+            #[cfg(windows)]
             log_file: Some(PathBuf::from(r"logs\stream-server.log")),
+            #[cfg(not(windows))]
+            log_file: Some(PathBuf::from("logs/stream-server.log")),
             no_hdr: false,
             restore_mic: false,
             print_config: None,

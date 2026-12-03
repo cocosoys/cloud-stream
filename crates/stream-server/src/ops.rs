@@ -765,6 +765,12 @@ pub enum Verb {
     List,
     /// 清理旧快照。
     Gc,
+    /// 运行时动态库自检（Linux）：这个 exe 需要哪些 soname、缺哪个、装什么包。
+    ///
+    /// 安装器 `--install` 的收尾清单靠它，人也能随时手动跑 —— "起来就
+    /// `error while loading shared libraries`" 是装完之后最常见的一次失败，
+    /// 而那时屏幕上通常只有一句话、没有包名。
+    Deps,
     /// 读配置文件里现在写着什么（只读，给配置表单用）。
     ConfigGet,
     /// 改配置：先留底，按键改写，校验通过才落盘。
@@ -780,6 +786,7 @@ impl Verb {
             "verify" => Some(Self::Verify),
             "list" => Some(Self::List),
             "gc" => Some(Self::Gc),
+            "deps" => Some(Self::Deps),
             "config-get" | "config_get" | "configget" => Some(Self::ConfigGet),
             "config-set" | "config_set" | "configset" => Some(Self::ConfigSet),
             _ => None,
@@ -1061,6 +1068,126 @@ fn key_json(key: &crate::configedit::Key, text: &str) -> serde_json::Value {
     doc
 }
 
+/// `--ops deps`：动态库自检。
+///
+/// 默认查自己这个 exe（安装器就是这么用的：它调 `stream-server --ops deps`，
+/// 问的是"装好的那个二进制在这个系统上跑得起来吗"）。`--ops-to <path>` 可以
+/// 改指别的 ELF，装前预检用得上。
+///
+/// 退出码沿用 `--ops` 的约定：0 = 齐了，3 = 有缺，4 = 压根读不出清单。
+fn run_deps(json: bool, target: Option<&str>) -> i32 {
+    let exe = match target {
+        Some(p) => PathBuf::from(p),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("ops deps: 拿不到自身路径: {err}");
+                return EXIT_MISSING;
+            }
+        },
+    };
+
+    // Windows 上没有这套清单：依赖是随包内的 DLL 一起发的，缺了属于打包事故，
+    // 不是"系统少装一个包"。这里明确说清，而不是给一份空表让人以为查过了。
+    #[cfg(windows)]
+    {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "exe": exe.display().to_string(),
+                    "platform": "windows",
+                    "needed": [],
+                    "missing": [],
+                    "note": "Windows 依赖随包内 DLL 分发，没有 soname 清单可查",
+                })
+            );
+        } else {
+            println!("deps: {} —— Windows 依赖随包内 DLL 一起发，无 soname 清单", exe.display());
+        }
+        return EXIT_OK;
+    }
+
+    #[cfg(not(windows))]
+    {
+        use crate::platform::deps;
+        let report = match deps::check(&exe) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("ops deps: {err}");
+                return EXIT_MISSING;
+            }
+        };
+        if json {
+            let needed: Vec<_> = report
+                .needed
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "soname": d.soname,
+                        "package": d.package,
+                        "why": d.why,
+                    })
+                })
+                .collect();
+            let missing: Vec<_> = report
+                .missing
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "soname": d.soname,
+                        "package": d.package,
+                        "why": d.why,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "exe": report.exe.display().to_string(),
+                    "platform": "linux",
+                    "needed": needed,
+                    "resolved": report.resolved,
+                    "missing": missing,
+                    "install": report.install_hint(),
+                    "clean": report.is_clean(),
+                }))
+                .unwrap_or_else(|_| "{}".to_owned())
+            );
+        } else {
+            println!("deps: {}", report.exe.display());
+            for (name, path) in &report.resolved {
+                println!("  ok      {name} -> {path}");
+            }
+            for dep in &report.missing {
+                match &dep.package {
+                    Some(pkg) => println!(
+                        "  MISSING {} （apt 包 {pkg}；缺了：{}）",
+                        dep.soname, dep.why
+                    ),
+                    None => println!("  MISSING {} （{}）", dep.soname, dep.why),
+                }
+            }
+            match report.install_hint() {
+                Some(hint) => println!("装齐它们：{hint}"),
+                None if report.is_clean() => {
+                    println!("  {} 个直接依赖全部就位", report.needed.len())
+                }
+                None => println!("缺的是底座库，先看系统本身"),
+            }
+        }
+        if report.is_clean() {
+            EXIT_OK
+        } else {
+            eprintln!(
+                "ops deps: 缺 {} 个动态库，服务端起来会 `error while loading shared libraries`",
+                report.missing.len()
+            );
+            EXIT_FAILED
+        }
+    }
+}
+
 /// 执行一次 `--ops` 调用并打印结果，返回值即进程退出码。
 ///
 /// 输出口径与 `--print-config` 一致：**stdout 只有结果**，解释性的话走 stderr。
@@ -1250,6 +1377,8 @@ pub fn execute(request: &Request) -> i32 {
                 EXIT_MISSING
             }
         },
+
+        Verb::Deps => run_deps(json, request.to.as_deref()),
 
         Verb::Verify => match verify(&root, &backups, request.to.as_deref()) {
             Ok(report) => {

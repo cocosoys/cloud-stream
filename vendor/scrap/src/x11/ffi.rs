@@ -100,6 +100,73 @@ extern "C" {
         e: *mut *mut xcb_generic_error_t,
     ) -> *mut xcb_get_geometry_reply_t;
 
+
+}
+
+// 事件/扩展查询：XDamage 改造需要「等事件」和「查扩展的首事件号」。
+///
+// 与上面同一份 libxcb，单独成块只为把「采集主路径」和「事件驱动改造」分开；
+// 本文件只在 Linux 编译，Windows 不受影响。
+#[link(name = "xcb")]
+extern "C" {
+    pub fn xcb_get_file_descriptor(c: *mut xcb_connection_t) -> i32;
+
+    pub fn xcb_flush(c: *mut xcb_connection_t) -> i32;
+
+    /// 返回的事件由 malloc 分配，调用方负责 `libc::free`。
+    pub fn xcb_poll_for_event(c: *mut xcb_connection_t) -> *mut xcb_generic_event_t;
+
+    pub fn xcb_query_extension(
+        c: *mut xcb_connection_t,
+        name_len: u16,
+        name: *const i8,
+    ) -> xcb_query_extension_cookie_t;
+
+    pub fn xcb_query_extension_reply(
+        c: *mut xcb_connection_t,
+        cookie: xcb_query_extension_cookie_t,
+        e: *mut *mut xcb_generic_error_t,
+    ) -> *mut xcb_query_extension_reply_t;
+}
+
+// XDamage：只在真的有绘制时通知，替代「每 20 ms 整屏回读 + memcmp」的空转。
+///
+// `libxcb-damage` 是独立 .so（Ubuntu 包名 libxcb-damage0-dev）。扩展不可用时
+// `xcb_damage_query_version_reply` 返回空指针，`capturer.rs` 会退回轮询路径。
+#[link(name = "xcb-damage")]
+extern "C" {
+    pub fn xcb_damage_query_version(
+        c: *mut xcb_connection_t,
+        client_major_version: u32,
+        client_minor_version: u32,
+    ) -> xcb_damage_query_version_cookie_t;
+
+    pub fn xcb_damage_query_version_reply(
+        c: *mut xcb_connection_t,
+        cookie: xcb_damage_query_version_cookie_t,
+        e: *mut *mut xcb_generic_error_t,
+    ) -> *mut xcb_damage_query_version_reply_t;
+
+    pub fn xcb_damage_create(
+        c: *mut xcb_connection_t,
+        damage: xcb_damage_damage_t,
+        drawable: xcb_drawable_t,
+        level: u8,
+    ) -> xcb_void_cookie_t;
+
+    pub fn xcb_damage_destroy(
+        c: *mut xcb_connection_t,
+        damage: xcb_damage_damage_t,
+    ) -> xcb_void_cookie_t;
+
+    // 保留声明：NON_EMPTY 级别要配它才能反复触发。当前实现用 RAW_RECTANGLES
+    // 级别，不调用它（原因见 capturer.rs 里 xcb_damage_create 上的注释）。
+    pub fn xcb_damage_subtract(
+        c: *mut xcb_connection_t,
+        damage: xcb_damage_damage_t,
+        repair: u32,
+        parts: u32,
+    );
 }
 
 pub const XCB_IMAGE_FORMAT_Z_PIXMAP: u8 = 2;
@@ -113,6 +180,9 @@ pub type xcb_timestamp_t = u32;
 pub type xcb_colormap_t = u32;
 pub type xcb_shm_seg_t = u32;
 pub type xcb_drawable_t = u32;
+pub type xcb_damage_damage_t = u32;
+pub const XCB_DAMAGE_REPORT_LEVEL_RAW_RECTANGLES: u8 = 0;
+pub const XCB_NONE: u32 = 0;
 pub type xcb_get_atom_name_cookie_t = u32;
 pub type xcb_get_atom_name_reply_t = u32;
 pub type xcb_get_atom_name_request_t = xcb_get_atom_name_reply_t;
@@ -280,4 +350,46 @@ pub struct xcb_get_geometry_reply_t {
     pub height: u16,
     pub border_width: u16,
     pub pad0: [u8; 2],
+}
+
+#[repr(C)]
+pub struct xcb_query_extension_cookie_t {
+    pub sequence: u32,
+}
+
+#[repr(C)]
+pub struct xcb_query_extension_reply_t {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub present: u8,
+    pub major_opcode: u8,
+    pub first_event: u8,
+    pub first_error: u8,
+}
+
+#[repr(C)]
+pub struct xcb_damage_query_version_cookie_t {
+    pub sequence: u32,
+}
+
+#[repr(C)]
+pub struct xcb_damage_query_version_reply_t {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub length: u32,
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+/// 只需读 `response_type`（首字节）来区分事件类型，其余字段不用展开。
+#[repr(C)]
+pub struct xcb_generic_event_t {
+    pub response_type: u8,
+    pub pad0: u8,
+    pub sequence: u16,
+    pub full_sequence: u32,
+    pub pad1: [u8; 24],
 }

@@ -284,8 +284,14 @@ pub async fn run() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // HDR 重复帧是 DXGI 的概念，Linux（X11）没有这条路径，M2 接 X11 采集时再看。
+    #[cfg(windows)]
     if cfg.no_hdr {
         scrap::dxgi::hdr::UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    if cfg.no_hdr {
+        log::info!("--no-hdr 在 Linux 上无意义（没有 DXGI HDR 路径）");
     }
     let _logger = init_logger(&cfg)?;
 
