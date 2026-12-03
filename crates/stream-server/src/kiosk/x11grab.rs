@@ -326,6 +326,7 @@ pub fn engage() -> Result<(), String> {
         let mut swallowed: u64 = 0;
         let mut replayed: u64 = 0;
         let mut pointer_grabbed = false;
+        let mut fwd_target: Option<Window> = None;
         while !flag.load(Ordering::Relaxed) {
             // 指针抓取跟随 `p,1` / `p,0` 切换。
             let want = POINTER_LOCK.load(Ordering::Relaxed);
@@ -388,23 +389,29 @@ pub fn engage() -> Result<(), String> {
                         // 撤抓→`XTestFakeKeyEvent` 重投→再抓（沙箱里重投的键不落地）。
                         // `XSendEvent` 合成事件绕过抓取直达目标窗口，MC 的 LWJGL
                         // 不看 `send_event` 位，照收 —— 沙箱实测 Esc 能回标题屏。
-                        let target = win.unwrap_or(root);
-                        let mut buf = [0u8; 192];
-                        buf[0] = type_ as u8;
-                        buf[1] = ke.keycode as u8;
-                        buf[32..40].copy_from_slice(&(target as u64).to_ne_bytes());
-                        buf[40..48].copy_from_slice(&(root as u64).to_ne_bytes());
-                        buf[96..100].copy_from_slice(&ke.state.to_ne_bytes());
-                        buf[104..108].copy_from_slice(&ke.keycode.to_ne_bytes());
-                        buf[108..112].copy_from_slice(&1i32.to_ne_bytes());
+                        // 目标窗口每次现找：engage 时窗口常常还没 map，缓存的 `win`
+                        // 会是 None —— 那就把键投给 root，等于扔进空气（踩过）。
+                        if fwd_target.is_none() {
+                            fwd_target = find_game_window(dpy, root, "Minecraft");
+                        }
+                        let target = fwd_target.or(win).unwrap_or(root);
+                        // 用**对齐的** XEvent 装事件再投：早前拿 `[u8;192]` 当 XEvent
+                        // 传给 Xlib，字段读取跨对齐边界，MC 的 LWJGL 收到后直接
+                        // 让 JVM 无声退出（`last_exit.reason=exited, code=None`）。
+                        let mut out: XEvent = std::mem::zeroed();
+                        {
+                            let raw = &mut out as *mut XEvent as *mut u8;
+                            let src = &ev as *const XEvent as *const u8;
+                            std::ptr::copy_nonoverlapping(src, raw, 192);
+                        }
+                        {
+                            let ke2 = &mut *(&mut out as *mut XEvent as *mut XKeyEvent);
+                            ke2.window = target;
+                            ke2.root = root;
+                            ke2.same_screen = 1;
+                        }
                         let mask: c_long = if type_ == KEY_PRESS { 1 << 0 } else { 1 << 1 };
-                        XSendEvent(
-                            dpy,
-                            target,
-                            0,
-                            mask,
-                            buf.as_mut_ptr() as *mut XEvent,
-                        );
+                        XSendEvent(dpy, target, 1, mask, &mut out);
                         XSync(dpy, 0);
                         replayed += 1;
                     }
