@@ -13,11 +13,24 @@
 //! | 层 | 位置 | 拦什么 | 为什么只有它能拦 |
 //! |---|---|---|---|
 //! | 注入端 | [`guard`] + `dispatch::win_input` | 浏览器上报的危险组合 | 传输之前就没了，最干净 |
-//! | 钩子 | [`hook`] | 物理键盘、别的进程的注入 | 系统级，只有它看得见 |
-//! | 策略 | [`policy`] | `Win` 组合、任务管理器 | 注册表层，钩子挡不住的地方 |
+//! | 钩子 | [`hook`] | 物理键盘、别的进程的注入 | 系统级，只有它看得见（仅 Windows） |
+//! | 策略 | [`policy`] | `Win` 组合、任务管理器 | 注册表层，钩子挡不住的地方（仅 Windows） |
 //!
 //! 三层都**不碰**同一次按键：注入的键由注入端判（钩子放行 `LLKHF_INJECTED`），
 //! 物理的键由钩子判。判据本身只有一份，在 [`guard::judge`]。
+//!
+//! ## Linux 只有注入端这一层（2026-12-04 定）
+//!
+//! Windows 的两层（钩子、注册表策略）在 Linux 上要么不存在、要么是空实现；
+//! 曾经补过一个"`XGrabKeyboard` + `XAllowEvents(ReplayKeyboard)`"的抓键层，
+//! 实测**必然**把注入端自己的键一起吞掉：本服务的键盘注入是 `XTestFakeKeyEvent`，
+//! 那是**合成事件**，而 X11 规定合成事件不会被 `ReplayKeyboard` 回放 ——
+//! 抓取成了截流。表现是锁定后菜单还能点（鼠标走的是绝对坐标），进游戏 Esc/F3
+//! 全死（键盘全走 XTest）；解锁立即恢复。
+//!
+//! 所以 Linux 的口径改成：**kiosk = 注入端判定**。危险组合在注入前就被拒，
+//! 这是 selkies 路线的本来语义（输入端只有一条 WebSocket，没有物理键盘可抓）。
+//! 抓键层整体删除，不再保留开关 —— 留一个"打开就锁死输入"的开关没有意义。
 //!
 //! ## 一定能被解开的理由
 //!
@@ -34,8 +47,6 @@
 pub mod guard;
 pub mod hook;
 pub mod policy;
-#[cfg(not(windows))]
-pub mod x11grab;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -142,7 +153,9 @@ pub fn state_path(cfg: &Config) -> PathBuf {
 /// 带着"任务管理器被禁用"运行下去。
 pub fn recover(cfg: &Config) {
     let file = state_path(cfg);
-    if policy::pending(&file) {
+    // 策略层是注册表层的：Linux 上根本没有"待还原"这回事，读它会打出
+    // "还原了上一轮残留的 N 条策略"这种假信号（那是个空 snapshot）。
+    if cfg!(windows) && policy::pending(&file) {
         match policy::restore(&file) {
             Ok(n) => log::info!("kiosk: 启动时还原了上一轮残留的 {n} 条策略（{}）", file.display()),
             Err(err) => log::warn!("kiosk: 启动时还原策略失败：{err}"),
@@ -151,8 +164,10 @@ pub fn recover(cfg: &Config) {
 
     let boot = Boot {
         state_file: file,
-        policy: cfg.kiosk && cfg.kiosk_policy,
-        hook: cfg.kiosk && cfg.kiosk_hook,
+        // 这两层只在 Windows 存在；Linux 上把它们报成 true 会让面板显示
+        // "策略已上锁 / 钩子已装"，而实际上这两件事在 Linux 上不可能发生。
+        policy: cfg!(windows) && cfg.kiosk && cfg.kiosk_policy,
+        hook: cfg!(windows) && cfg.kiosk && cfg.kiosk_hook,
         password: cfg.kiosk_password.clone().filter(|s| !s.trim().is_empty()),
     };
     let (policy_on, password_set) = (boot.policy, boot.password.is_some());
@@ -166,7 +181,7 @@ pub fn recover(cfg: &Config) {
 
     // 钩子装上之后不立刻生效（`set_armed(false)`），等真正锁定才拦。
     // 这样"启用了 kiosk 但暂时没锁"的部署里，物理键盘一切照旧。
-    if cfg.kiosk_hook {
+    if cfg!(windows) && cfg.kiosk_hook {
         match hook::start() {
             Ok(()) => hook::set_armed(false),
             // 装不上不是致命错误：还有注入端与策略两层，而且钩子失败最常见的
@@ -210,12 +225,9 @@ pub fn engage(reason: &str) -> Result<Status, String> {
     if boot.hook {
         hook::set_armed(true);
     }
-    // Linux：没有钩子，等价的那层是 X11 被动抓键（见 [`x11grab`] 的模块注释）。
-    #[cfg(not(windows))]
-    if let Err(err) = x11grab::engage() {
-        // 与策略层失败同一个口径：抓不到只是少一层，不是"拒绝上锁"。
-        log::warn!("kiosk: X11 抓键失败，继续用注入端过滤：{err}");
-    }
+    // Linux 不加抓键层：注入是 XTest 合成事件，`ReplayKeyboard` 不回放合成事件，
+    // 抓了就等于把游戏输入一起截断（见模块文档最后一段）。这里只置位，让
+    // `dispatch::win_input` 的 guard 开始判定。
     ARMED.store(true, Ordering::Relaxed);
     let now = crate::game::now_unix();
     SINCE.store(now, Ordering::Relaxed);
@@ -228,9 +240,6 @@ pub fn engage(reason: &str) -> Result<Status, String> {
 pub fn disarm(reason: &str) -> Result<Status, String> {
     let was = ARMED.swap(false, Ordering::Relaxed);
     SINCE.store(0, Ordering::Relaxed);
-
-    #[cfg(not(windows))]
-    x11grab::release();
 
     // 顺序与上锁相反：先还原注册表（它对桌面的影响最大），再撤钩子与过滤。
     // 每一层独立成败 —— 一层失败不能让后面的层留在锁着的状态。
