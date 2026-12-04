@@ -88,6 +88,7 @@ pub mod screenshot;
 pub mod settings;
 pub mod shared;
 pub mod stats;
+pub mod vblank;
 
 pub use stats::{FrameCounters, PipelineSnapshot, PipelineStats};
 pub use capture::CaptureWorker;
@@ -328,8 +329,12 @@ impl PipelineHandle {
     }
 
     /// `STOP_VIDEO`: stop writing samples; resources stay alive.
+    ///
+    /// #7 (M8): 同时摘掉 `_FAKE_SCREEN_FPS` —— 停流之后假 vblank 不该再按
+    /// 上一秒的出帧节奏空转，`-fakescreenfps` 的地板才是空闲桌面的口径。
     pub fn stop(&self) {
         self.video_on.store(false, Ordering::SeqCst);
+        crate::pipeline::vblank::clear();
     }
 
     pub fn is_on(&self) -> bool {
@@ -351,6 +356,8 @@ impl PipelineHandle {
     pub fn stop_loop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.video_on.store(false, Ordering::SeqCst);
+        // #7 (M8): 会话结束同样把假 vblank 退回地板。
+        crate::pipeline::vblank::clear();
     }
 
     /// #53: RTCP PLI/FIR listener entry point. The capture loop consumes the
@@ -988,6 +995,9 @@ fn run_inner_beat(
     let mut reason = String::new();
     // #60: frame dump counter (valid frames only).
     let mut dump_idx: u64 = 0;
+    // #7 (M8): 假 vblank 跟随真实出帧节奏 —— 只在统计窗口边界写
+    // `_FAKE_SCREEN_FPS`，值不变时不 fork `xprop`。
+    let mut vblank = vblank::Writer::new();
     // #60: encoded-VP8 IVF window buffer + sequence.
     let mut ivf_frames: Vec<(Vec<u8>, i64)> = Vec::new();
     let mut ivf_seq: u64 = 0;
@@ -1163,12 +1173,35 @@ fn run_inner_beat(
                 })
                 .unwrap_or_else(|| "-".to_owned());
             let ack_now = ack::snapshot();
+            // #7 (M8): 假 vblank 与真实出帧节奏同源。口径是"本窗口真正出帧的
+            // 速率"（new + repeat + 复用），不是"新帧数" —— 后者在静止桌面上
+            // 会把自己压到几 Hz，形成自锁。停流（`on=0`）时把属性摘掉，回到
+            // `-fakescreenfps` 的地板。
+            let out_frames = d(c.new_frames, prev_counters.new_frames)
+                + d(c.repeat_ok, prev_counters.repeat_ok)
+                + d(c.repeat_reused, prev_counters.repeat_reused);
+            // 静止桌面上的"真实出帧"靠 repeat 撑着，但刚起流/还没人看时这一窗口
+            // 可能只有个位数帧；把 vblank 照这个数写下去，下一窗口能采到的帧更少
+            // —— 自己把自己饿死。所以下限取本次运行的**标称帧率**（`--fps`），
+            // 只有 uncapped 会话才允许完全交给实测值。写下去的是"这条流真正在跑
+            // 的那个 fps"，两侧从此同一根时钟。
+            let vb_frames = if !settings.uncapped() && settings.fps() > 0 {
+                out_frames.max((settings.fps() as f64 * since_log.as_secs_f64()) as u64)
+            } else {
+                out_frames
+            };
+            let vb_now = if handle.is_on() {
+                vblank.apply(vb_frames, since_log.as_secs_f64())
+            } else {
+                vblank.clear();
+                None
+            };
             log::info!(
                 "pipeline {:.1}s: loop={:.1}Hz new={} repeat={} skip={} wb={} inv={} cap_err={} \
                  enc_ok={} enc_no_out={} enc_err={} ws_err={} cap_wait={:.2}ms poll={:.2}ms conv={:.2}ms \
                  enc_avg={:.1}ms enc_rep={:.1}ms pipe_avg={:.1}ms scale={} carry={} paint={} on={} m={} m2={} dm={} pm={} \
                  ms={} pin={} clip={} dmax={} av={} kf={} gate={} still={} ackheld={} ackgap={} ackdn={} ackskip={} \
-                 rep_reuse={}",
+                 rep_reuse={} vb={}",
                 since_log.as_secs_f64(),
                 beats as f64 / since_log.as_secs_f64(),
                 d(c.new_frames, prev_counters.new_frames),
@@ -1207,7 +1240,8 @@ fn run_inner_beat(
                 ack_now.since_ack,
                 ack_now.slots,
                 d(c.ack_skipped, prev_counters.ack_skipped),
-                d(c.repeat_reused, prev_counters.repeat_reused)
+                d(c.repeat_reused, prev_counters.repeat_reused),
+                vb_now.unwrap_or(0)
             );
             prev_encode_ms = enc_ms_tot;
             prev_encode_n = enc_n_tot;

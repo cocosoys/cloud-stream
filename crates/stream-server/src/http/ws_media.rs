@@ -1442,6 +1442,11 @@ where
         }
         Action::StopVideo => {
             *streaming = false;
+            // #7 (M8): 停流就把假 vblank 摘掉，别让 Xvfb 按上一秒的出帧节奏空转。
+            // 有别的观众还在看时它会在一两个统计窗口内被重新写回去，代价只是
+            // 短暂回到 `-fakescreenfps` 地板；而"页面按了暂停、后台却还在 60 Hz
+            // 拉假 vblank"是实打实的空转。
+            crate::pipeline::vblank::clear();
             log::info!("ws media: STOP_VIDEO");
         }
         // #106: 面板打开/关闭统计。页面只在面板可见时订阅（`lib/stream-stats.js`

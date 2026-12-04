@@ -10,15 +10,51 @@ set -euo pipefail
 XVFB="${1:-${XVFB:-$HOME/.cache/cloud-stream/xvfb/out/Xvfb}}"
 [ -x "$XVFB" ] || { echo "找不到可执行的 Xvfb：$XVFB" >&2; exit 1; }
 
-D=:991
-LOCK=/tmp/.X991-lock
-pkill -f "Xvfb $D " >/dev/null 2>&1 || true
-rm -f "$LOCK"
+# 每次挑一个真正空闲的 display 号。用固定 :991 的旧写法会在上一次的验证进程
+# 还活着时"连到旧 server"：报告说 SELKIES-FRAMEBUFFER / GLX 不在，其实测的是
+# 上一版二进制。这里顺手把 lock 里的 pid 校验一遍，确保测的是本次这个文件。
+D=""
+# 要对付两件同时发生的事：沙箱回滚会抹掉 /tmp/.X11-unix 里的 socket 文件，
+# 而那次验证起的 Xvfb 进程仍然活着（抽象 socket 还在）。这时"文件空 + 连不上"
+# 两条常规判据都会说这个 display 空闲，实际一 bind 就撞上旧 server、新进程
+# 直接退出，量到的还是上一版二进制（SELKIES / GLX 报"不在"就是这么来的）。
+# 做法：先随机挑一个不常用的号，起完之后以"socket 文件真的出现 + 进程是本次
+# 这个二进制"为准；任何一条不满足就换号重试。
+D=""
+for _ in $(seq 1 8); do
+  n=$(( (RANDOM % 40) + 960 ))
+  if DISPLAY=":$n" xdpyinfo >/dev/null 2>&1; then continue; fi
+  D=":$n"; break
+done
+[ -n "$D" ] || { echo "没有空闲 display（:991–:999 都被占用）" >&2; exit 1; }
+NUM="${D#:}"
+LOCK="/tmp/.X$NUM-lock"
+SOCK="/tmp/.X11-unix/X$NUM"
 trap 'pkill -f "Xvfb $D " >/dev/null 2>&1 || true; rm -f "$LOCK"' EXIT
 
 nohup "$XVFB" "$D" -screen 0 2560x1440x24 -nolisten tcp -fakescreenfps 30 \
   >/tmp/cs-xvfb-verify.log 2>&1 &
-for _ in $(seq 1 30); do [ -S "/tmp/.X11-unix/X991" ] && break; sleep 0.2; done
+for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 0.2; done
+if [ ! -S "$SOCK" ]; then
+  echo "  display $D 没起来（socket 未出现，多半撞上了回滚后残留的旧 Xvfb）" >&2
+  exit 1
+fi
+# 校验：这个 display 背后跑的必须就是我传进来的那个二进制，否则后面三项
+# 全部是"在旧 server 上量新文件"。
+pid="$(cat "$LOCK" 2>/dev/null | tr -d '[:space:]')"
+exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+if [ "$(readlink -f "$XVFB")" != "$exe" ]; then
+  echo "  display $D 背后的进程不是 $XVFB（pid=$pid exe=$exe）" >&2
+  exit 1
+fi
+
+# socket 出现 ≠ 扩展注册完。GLX / SELKIES-FRAMEBUFFER 是最后注册的两个，
+# 刚起来 100 ms 内 `xdpyinfo` 只能看到一半，于是脚本会把"还没注册"误报成
+# "不在"。等它们真的出现再开始量（最多 10 s，超时后面每项会如实报不在）。
+for _ in $(seq 1 50); do
+  DISPLAY="$D" xdpyinfo -queryExtensions 2>/dev/null | grep -q 'SELKIES-FRAMEBUFFER' && break
+  sleep 0.2
+done
 
 export DISPLAY="$D"
 fail=0
