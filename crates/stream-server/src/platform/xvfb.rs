@@ -224,45 +224,189 @@ pub fn ensure_binary() -> Result<PathBuf, String> {
 // ---------------------------------------------------------------------------
 
 /// 自己起起来的那个会话。
+///
+/// `child` 是 `Option`，因为"这个显示号"可能在本次进程启动之前就由上一轮自己
+/// 起好了。那种情况下我们只是**接上**它（[`reuse`]），不拥有它的生命周期 ——
+/// 游戏还画在上面，杀它就是杀画面。
 #[derive(Debug)]
 pub struct Session {
     pub display: String,
     pub binary: PathBuf,
     pub size: (u32, u32),
-    pub child: Child,
+    pub child: Option<Child>,
 }
 
 impl Session {
+    /// 是复用上一轮的显示，还是这一轮新起的。
+    pub fn reused(&self) -> bool {
+        self.child.is_none()
+    }
+
     pub fn describe(&self) -> String {
         format!(
-            "{}x{} on {}（{}）",
+            "{}x{} on {}（{}{}）",
             self.size.0,
             self.size.1,
             self.display,
-            self.binary.display()
+            self.binary.display(),
+            if self.reused() { "，复用上一轮" } else { "" }
         )
     }
 }
 
-/// 找一个没被占用的 display 号（`:90` 起）。
+/// root window 上打的标记：证明"这个 display 是我们起的"，不是别人的桌面。
+///
+/// 判据只认它，不认"这个号看着没人用" —— 后者在回滚 / 强杀之后完全不可信：
+/// socket 文件被抹掉了、旧 server 还在跑，按文件选号会挑到同一个号再启一次，
+/// 新 server 抢不到号退出，而我们却连到了一个不属于本进程的显示。
+const MARK_PROP: &str = "CLOUD_STREAM_XVFB";
+
+/// 上一轮用的显示号落在这里，下次启动先试它。
+const STATE_NAME: &str = "display";
+
+/// 这个 display 有 server 在应答吗。
+fn live(display: &str) -> bool {
+    capture("xdpyinfo", &["-display", display]).is_ok()
+}
+
+/// 这个 display 是我们自己起的吗（root 上有 [`MARK_PROP`]）。
+///
+/// 判据是 `xprop` 的**值**，不是"输出里出现过这个名字" —— 属性不存在时 xprop
+/// 打印的是 `CLOUD_STREAM_XVFB:  not found.`，按包含关系判断会把全世界都当成
+/// 自己的（这一版第一次跑就复用了别人的 :98）。
+fn ours(display: &str) -> bool {
+    capture("xprop", &["-display", display, "-root", MARK_PROP])
+        .map(|out| marker_present(&out))
+        .unwrap_or(false)
+}
+
+/// `xprop -root <name>` 的输出里到底有没有这条值。
+///
+/// 存在的形态是 `CLOUD_STREAM_XVFB(STRING) = "1234"`；不存在是
+/// `CLOUD_STREAM_XVFB:  not found.`。判据必须是"有等号且没有 not found" ——
+/// 只按"输出里出现了名字"判断，会把所有没有这条属性的 server 都认成自己的。
+pub fn marker_present(out: &str) -> bool {
+    out.contains('=') && !out.contains("not found")
+}
+
+/// 打标记。失败只影响"下次能不能复用"，不影响本轮。
+fn mark(display: &str) {
+    let pid = std::process::id().to_string();
+    if let Err(err) = capture(
+        "xprop",
+        &[
+            "-display",
+            display,
+            "-root",
+            "-f",
+            MARK_PROP,
+            "8s",
+            "-set",
+            MARK_PROP,
+            &pid,
+        ],
+    ) {
+        log::warn!("display: 标记 {display} 失败（{err}）；下次启动不会复用这一轮");
+    }
+}
+
+fn state_file(state: Option<&Path>) -> Option<PathBuf> {
+    state.map(|dir| dir.join(STATE_NAME))
+}
+
+fn read_persisted(state: Option<&Path>) -> Option<u32> {
+    let path = state_file(state)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    text.trim().parse::<u32>().ok().filter(|n| (90..120).contains(n))
+}
+
+fn persist(state: Option<&Path>, num: u32) {
+    let Some(path) = state_file(state) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = std::fs::write(&path, format!("{num}\n")) {
+        log::warn!("display: 记录显示号 {num} 失败（{err}）");
+    }
+}
+
+/// 接上一轮自己起、现在还活着的那个显示，优先上一轮用过的号。
+///
+/// 这条路径存在的唯一理由：**采集点和被控程序必须在同一个 display 上**。进程
+/// 重启时若另起一个号，游戏还在旧号上画，采集在新号上读 —— 每帧都是纯零，
+/// 前端看到的就是"没有图像 + fps 0–1"。
+fn reuse(binary: &Path, width: u32, height: u32, state: Option<&Path>) -> Option<Session> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(n) = read_persisted(state) {
+        candidates.push(format!(":{n}"));
+    }
+    for n in 90..120u32 {
+        if !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
+            continue;
+        }
+        let display = format!(":{n}");
+        if !candidates.iter().any(|c| c == &display) {
+            candidates.push(display);
+        }
+    }
+    for display in candidates {
+        if !live(&display) || !ours(&display) {
+            continue;
+        }
+        std::env::set_var("DISPLAY", &display);
+        if let Ok(num) = display[1..].parse::<u32>() {
+            persist(state, num);
+        }
+        return Some(Session {
+            display,
+            binary: binary.to_owned(),
+            size: (width, height),
+            child: None,
+        });
+    }
+    None
+}
+
+/// 找一个真的没被占用的 display 号（`:90` 起）。
+///
+/// "没被占用"必须同时满足两件事：没有 lock/socket 文件，**而且没有 server 在
+/// 应答**。只看文件会在"文件被回滚抹掉、进程还活着"的场景里选到一个活着的号。
 fn free_display() -> Option<String> {
     for n in 90..120u32 {
         let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
         let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
-        if !lock.exists() && !sock.exists() {
-            return Some(format!(":{n}"));
+        let display = format!(":{n}");
+        if !lock.exists() && !sock.exists() && !live(&display) {
+            return Some(display);
         }
     }
     None
 }
 
-/// 起一个 Xvfb：`-screen 0 WxHx24 -nolisten tcp -fakescreenfps <fps>`。
+/// 起一个 Xvfb：`-screen 0 WxHx24 -nolisten tcp -fakescreenfps <fps>`；
+/// 上一轮自己起的还活着就接上它（见 [`reuse`]）。
 ///
 /// `-fakescreenfps` 是补丁 4 的入口：假 vblank 就以这个速率跑；pipeline 之后
 /// 还会按真实出帧节奏写 `_FAKE_SCREEN_FPS`（那是 M8 的事），这里是地板。
-pub fn start(binary: &Path, width: u32, height: u32, fps: u32) -> Result<Session, String> {
+pub fn start(
+    binary: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    state: Option<&Path>,
+) -> Result<Session, String> {
+    if let Some(session) = reuse(binary, width, height, state) {
+        // 显示号是**会话属性**：换了号，游戏就被落在旧号上，采集读到的每一帧都是零。
+        log::info!(
+            "display: 复用 {}（上一轮自己起的 Xvfb 仍在运行，不换号）",
+            session.display
+        );
+        return Ok(session);
+    }
     let display = free_display().ok_or_else(|| "没有空闲的 X display 号（:90–:119）".to_owned())?;
-    let num = &display[1..];
+    let num: u32 = display[1..]
+        .parse()
+        .map_err(|e| format!("解析显示号失败（{display}）：{e}"))?;
     let child = Command::new(binary)
         .arg(&display)
         .args([
@@ -285,11 +429,13 @@ pub fn start(binary: &Path, width: u32, height: u32, fps: u32) -> Result<Session
     while Instant::now() < deadline {
         if sock.exists() {
             std::env::set_var("DISPLAY", &display);
+            mark(&display);
+            persist(state, num);
             return Ok(Session {
                 display,
                 binary: binary.to_owned(),
                 size: (width, height),
-                child,
+                child: Some(child),
             });
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -311,7 +457,15 @@ pub enum StartupDisplay {
 }
 
 /// 启动期检查：先探，必要时补。
-pub fn ensure_session(width: u32, height: u32, fps: u32) -> StartupDisplay {
+///
+/// `state` 是放"上一轮显示号"的目录（一般在 `<工作目录>/logs` 下）。传 `None`
+/// 时只是不复用上一轮、也不能保证下次可复用，不影响本次可用性。
+pub fn ensure_session(
+    width: u32,
+    height: u32,
+    fps: u32,
+    state: Option<&Path>,
+) -> StartupDisplay {
     let cap = probe();
     if cap.display.is_some() {
         if cap.usable() {
@@ -323,12 +477,12 @@ pub fn ensure_session(width: u32, height: u32, fps: u32) -> StartupDisplay {
             Err(e) => StartupDisplay::None(format!("{}；且 {}", cap.summary(), e)),
         };
     }
-    // DISPLAY 没设：由我们自己起。
+    // DISPLAY 没设：我们自己管 —— 先看上一轮那个还在不在，再决定起不起。
     let bin = match ensure_binary() {
         Ok(b) => b,
         Err(e) => return StartupDisplay::None(e),
     };
-    match start(&bin, width, height, fps) {
+    match start(&bin, width, height, fps, state) {
         Ok(session) => StartupDisplay::Started(session),
         Err(e) => StartupDisplay::None(e),
     }
@@ -388,6 +542,15 @@ pub fn run_op(json: bool, build: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_must_be_a_value_not_a_name() {
+        // 没有这条属性时 xprop 打印的是 not found：不能当成"是我们的"。
+        assert!(!marker_present(
+            "CLOUD_STREAM_XVFB:  not found.\n"
+        ));
+        assert!(marker_present("CLOUD_STREAM_XVFB(STRING) = \"1234\"\n"));
+    }
 
     #[test]
     fn parses_patched_query() {

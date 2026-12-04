@@ -316,13 +316,28 @@ pub async fn run() -> anyhow::Result<()> {
     {
         use crate::platform::xvfb::StartupDisplay;
         let want = (cfg.width.max(64), cfg.height.max(64));
-        match crate::platform::xvfb::ensure_session(want.0, want.1, cfg.fps.max(1)) {
+        // 显示号落在日志目录里：下次启动先试它，而不是"按 socket 文件挑个空的"。
+        let state = cfg
+            .log_file
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        match crate::platform::xvfb::ensure_session(
+            want.0,
+            want.1,
+            cfg.fps.max(1),
+            state.as_deref(),
+        ) {
             StartupDisplay::Existing(cap) => {
                 log::info!("display: {}（合格，桌面按客户端尺寸真改）", cap.summary());
                 crate::dispatch::display::remember_original();
             }
             StartupDisplay::Started(session) => {
-                log::info!("display: 自起 {}", session.describe());
+                if session.reused() {
+                    log::info!("display: 复用 {}", session.describe());
+                } else {
+                    log::info!("display: 自起 {}", session.describe());
+                }
                 crate::dispatch::display::remember_original();
             }
             StartupDisplay::Unusable(cap, bin) => {
