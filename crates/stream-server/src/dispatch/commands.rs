@@ -33,6 +33,11 @@ pub enum Action {
     InputStub(String),
     /// `_arg_fps,<N>` (#50) — client frame-rate request; clamped by settings.
     SetFps(u32),
+    /// `CLIENT_FRAME_ACK <fid> <held_ms>` (#7/M7) — the official frontend's
+    /// receipt report, sent every 50 ms. `fid` is the newest frame it decoded,
+    /// `held_ms` how long that frame sat in its queue. Space separated, not
+    /// comma separated: it is emitted by `selkies-core`, not by the panel.
+    FrameAck(u32, u32),
     /// `r,<W>x<H>` (#50) — client resolution request (scaler target).
     SetResolution(u32, u32),
     /// `dr,<W>x<H>` (#89) — change the *host display mode* itself so the
@@ -104,6 +109,19 @@ pub fn classify(line: &str) -> Action {
     let line = line.trim();
     if line.is_empty() {
         return Action::Unknown(String::from("<empty>"));
+    }
+
+    // ---- #7 (M7): `CLIENT_FRAME_ACK <fid> <held_ms>`, space separated. ----
+    // Checked before `split_command`, which only splits on a comma.
+    if let Some(args) = line.strip_prefix("CLIENT_FRAME_ACK ") {
+        let mut it = args.split_whitespace();
+        return match (it.next(), it.next()) {
+            (Some(fid), Some(held)) => match (fid.parse::<u32>(), held.parse::<u32>()) {
+                (Ok(fid), Ok(held)) => Action::FrameAck(fid, held),
+                _ => Action::Unknown(line.to_owned()),
+            },
+            _ => Action::Unknown(line.to_owned()),
+        };
     }
 
     // ---- A group: exact bare tokens first. ----

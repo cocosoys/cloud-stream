@@ -86,6 +86,16 @@ pub trait EncoderApi {
         Ok(())
     }
 
+    /// #7 (M7): mark every 16x16 block of the *next* encode active or inactive.
+    /// Inactive blocks are coded as skips against the reference frame — a still
+    /// desktop is exactly that, and coding it block-by-block instead of by a
+    /// full residual search is what makes a still frame cost ~1 ms instead of
+    /// ~5 ms. Backends that cannot express it keep the default error and the
+    /// caller falls back to a normal encode.
+    fn set_active_map(&mut self, _active: bool) -> ResultType<()> {
+        Err(hbb_common::anyhow::anyhow!("this encoder has no active map"))
+    }
+
     fn bitrate(&self) -> u32;
 
     fn support_changing_quality(&self) -> bool;

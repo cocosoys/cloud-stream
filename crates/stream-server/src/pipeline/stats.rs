@@ -152,6 +152,21 @@ pub struct FrameCounters {
     pub repeat_frames: u64,
     /// WouldBlock timeouts that still produced a repeat or skipped one.
     pub would_block: u64,
+    /// #7 (M7): still frames sent by re-using the previous still payload
+    /// instead of re-encoding. A block-skip frame carries no residual at all,
+    /// so handing the decoder the very same bytes twice is idempotent: the
+    /// second decode reconstructs the same reference picture. This is what
+    /// took the still-frame cost from 2 ms to a memcpy.
+    pub repeat_reused: u64,
+    /// #7 (M7): still frames not sent because the client's `CLIENT_FRAME_ACK`
+    /// showed it was still holding frames it had not decoded (`frames_since_ack`
+    /// past the window). Upstream calls this the same thing: backpressure.
+    pub ack_skipped: u64,
+    /// #130: beats the loop spent with the video gate closed (`STOP_VIDEO`).
+    /// Every other counter stays at zero on those beats, which is
+    /// indistinguishable from "the encoder died" in the log unless the gate is
+    /// reported separately.
+    pub gate_closed: u64,
     /// Frames reported invalid by the capturer.
     pub invalid: u64,
     /// Fatal capturer read errors this window.
@@ -183,6 +198,24 @@ pub struct PipelineStats {
     pub encode_timing: Timing,
     /// Capture + YUV conversion + encode end-to-end cost, new frames only.
     pub pipeline_timing: Timing,
+    /// #7 (M7): repeat-frame encode cost, kept apart from `encode_timing`.
+    ///
+    /// `encode_timing` is new frames only (see the module note), so a static
+    /// desktop window used to report *nothing* about the work it did all
+    /// window long. The two costs are not comparable either: a repeat encodes
+    /// an identical frame, which libvpx can code as skip blocks, while a new
+    /// frame carries the whole residual. Sharing one average made a 600 ms
+    /// keyframe look like the steady-state cost and, in the other direction,
+    /// hid how expensive a still-screen cadence actually was.
+    pub repeat_encode_timing: Timing,
+    /// #7 (M7): session-total encode work, **never** reset by
+    /// `reset_window`, so the 5 s log line can report a true window average
+    /// (`Δms / Δn`) instead of a lifetime average that one 600 ms keyframe
+    /// pins forever. A static window then honestly reads `enc_avg=0.0`.
+    pub encode_ms_total: f64,
+    pub encode_n_total: u64,
+    pub repeat_ms_total: f64,
+    pub repeat_n_total: u64,
     /// #78: capture beat start -> `write_sample` returned, new frames only.
     /// `pipeline_timing` stops at the encoder; the difference is the hand-off
     /// queue, which is exactly what grows when the link cannot keep up.
@@ -265,6 +298,7 @@ impl PipelineStats {
         self.counters = FrameCounters::default();
         self.encode_timing.reset();
         self.pipeline_timing.reset();
+        self.repeat_encode_timing.reset();
         self.send_timing.reset();
         self.bytes_sent = 0;
     }

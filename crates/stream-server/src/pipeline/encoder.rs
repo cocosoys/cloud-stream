@@ -102,6 +102,10 @@ pub struct VideoEncoder {
     /// property of the instantiated codec context, so the loop compares it
     /// against the process-wide pick.
     codec: VideoCodec,
+    /// #7 (M7): does the backend accept `VP8E_SET_ACTIVEMAP`? `None` until the
+    /// first still frame asks; `Some(false)` stops asking (and is logged once)
+    /// so an unsupported control cannot turn every still beat into a warning.
+    active_map: Option<bool>,
 }
 
 impl VideoEncoder {
@@ -208,6 +212,7 @@ impl VideoEncoder {
             rc,
             crf,
             codec,
+            active_map: None,
         })
     }
 
@@ -243,6 +248,55 @@ impl VideoEncoder {
             Err(e) if e.is::<VpxNoOutput>() => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// #7 (M7): encode a frame whose pixels are **identical** to the reference
+    /// frame — a still desktop — with every 16x16 block marked inactive.
+    ///
+    /// Why not simply re-send the previous payload? Because the decoder
+    /// re-applies its residual against the reference frame, which drifts the
+    /// picture (the R2 note in `mod.rs`). Why not re-encode normally? Because
+    /// that costs a full residual search over the whole frame (measured 5.1 ms
+    /// at 1710x794) for a frame whose correct output is "nothing changed".
+    /// With the active map at zero libvpx codes every block as a skip, so the
+    /// reference chain stays exact and the work is proportional to the block
+    /// count, not the pixel count.
+    ///
+    /// Falls back to a plain encode when the control is unsupported.
+    pub fn encode_still(
+        &mut self,
+        input: EncodeInput,
+        pts_ms: i64,
+    ) -> anyhow::Result<(Option<VideoFrame>, bool)> {
+        let skipped = match self.active_map {
+            Some(false) => false,
+            _ => match self.encoder.set_active_map(false) {
+                Ok(()) => {
+                    self.active_map = Some(true);
+                    true
+                }
+                Err(e) => {
+                    self.active_map = Some(false);
+                    log::warn!(
+                        "active map unsupported ({e:#}): still frames fall back to a full encode"
+                    );
+                    false
+                }
+            },
+        };
+        // `?` must not short-circuit the restore: an encode error would leave
+        // every later block marked inactive, i.e. a frozen picture.
+        let result = self.encode(input, pts_ms);
+        if skipped {
+            // A still frame is an exception, not the new normal: the next new
+            // frame must carry its full residual.
+            if let Err(e) = self.encoder.set_active_map(true) {
+                log::warn!("active map restore failed: {e:#}");
+                self.active_map = Some(false);
+                return Err(e.into());
+            }
+        }
+        Ok((result?, skipped))
     }
 
     /// Internal encoder bitrate in kbps, for the stream_info / stats panel.

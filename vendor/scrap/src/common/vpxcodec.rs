@@ -342,6 +342,32 @@ impl EncoderApi for VpxEncoder {
         }
     }
 
+    /// #7 (M7): `VP8E_SET_ACTIVEMAP` — one byte per 16x16 macroblock, 1 =
+    /// coded, 0 = skip. VP9 accepts the same control id as VP8 (both ifaces
+    /// implement it in libvpx), so a still frame can be expressed as "every
+    /// block is unchanged" instead of re-running the full residual search over
+    /// 5 million pixels. libvpx copies the map at control time, so the buffer
+    /// only has to live for this call.
+    fn set_active_map(&mut self, active: bool) -> ResultType<()> {
+        let rows = (self.height.div_ceil(16)).max(1);
+        let cols = (self.width.div_ceil(16)).max(1);
+        let mut map = vec![u8::from(active); rows * cols];
+        let mut am = super::vpx::vpx_active_map_t {
+            active_map: map.as_mut_ptr(),
+            rows: rows as c_uint,
+            cols: cols as c_uint,
+        };
+        let rc = unsafe {
+            vpx_codec_control_(&mut self.ctx, VP8E_SET_ACTIVEMAP as _, &mut am)
+        };
+        if rc != VPX_CODEC_OK {
+            hbb_common::anyhow::bail!(
+                "VP8E_SET_ACTIVEMAP(active={active}) rejected: {rc:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
         self.yuvfmt.clone()
     }

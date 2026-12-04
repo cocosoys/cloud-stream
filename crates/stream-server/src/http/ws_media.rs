@@ -1379,11 +1379,14 @@ where
             }
             return Ok(Intent::default());
         }
-        // 帧确认/解码节奏/多屏布局都是浏览器侧的节流信息；服务端这一版不据此
-        // 调速（`vb,` 才是码率入口），记 debug 不当作错误。
+        // 帧确认/解码节奏/多屏布局都是浏览器侧的节流信息。
+        //
+        // #7 (M7)：`CLIENT_FRAME_ACK` 不再吞在这里 —— 它带着"客户端最新解到
+        // 第几帧、那帧在它的队列里压了多久"，是管线唯一能拿到的背压信号（见
+        // `pipeline::ack`）。吞掉的版本正是"服务端 60 fps、页面 0–1 fps"时服务
+        // 端完全不知情的原因。
         _ if line.starts_with("LOST_FRAME")
             || line.starts_with("DECODE_PACE")
-            || line.starts_with("CLIENT_FRAME_ACK")
             || line.starts_with("vp,") =>
         {
             log::debug!("ws media: `{}` noted", short(line));
@@ -1443,6 +1446,14 @@ where
         }
         // #106: 面板打开/关闭统计。页面只在面板可见时订阅（`lib/stream-stats.js`
         // 的 `statsOpen`），所以这两条就是"现在有没有人看"的全部信号。
+        // #7 (M7): the frontend's receipt report. It carries the two numbers
+        // the pipeline needs to stop feeding a client that is behind: the
+        // newest decoded frame id and how long it sat in the client's queue.
+        Action::FrameAck(fid, held) => {
+            // 归到**这条下行**（浏览器标签页）名下：同一台机器上两个观众各
+            // 有各的队列和解码速率，一个落后不该让另一个停发（见 ack.rs）。
+            crate::pipeline::ack::record_for(session_id, fid, held);
+        }
         Action::StatsOn => {
             if !*stats_on {
                 *stats_on = true;
@@ -1460,8 +1471,44 @@ where
             log::info!("ws media: fps -> {}", pipeline.settings.fps());
         }
         Action::SetResolution(w, h) => {
-            pipeline.settings.set_resolution(w, h);
-            log::info!("ws media: resolution -> {w}x{h}");
+            // Linux：`r,WxH` 就是"把桌面改成这个尺寸"，不是"把画面缩成这个尺寸"。
+            //
+            // 写回设置的是**实际生效值**而不是请求值：改得成，两者相等；改不成
+            // （超出 RandR 上限、没有 connected output）时页面拿到的仍是真实
+            // 几何，指针空间与帧尺寸不会分家 —— 这正是 #125 那条"宣告尺寸与帧
+            // 尺寸不一致"的谎的根治法。
+            #[cfg(not(windows))]
+            {
+                match tokio::task::spawn_blocking(move || crate::dispatch::display::apply(w, h))
+                    .await
+                {
+                    Ok(Ok(applied)) => {
+                        pipeline
+                            .settings
+                            .set_resolution(applied.applied.0, applied.applied.1);
+                        log::info!(
+                            "ws media: desktop {}x{} -> {}x{} ({})",
+                            applied.requested.0,
+                            applied.requested.1,
+                            applied.applied.0,
+                            applied.applied.1,
+                            applied.strategy
+                        );
+                    }
+                    Ok(Err(reason)) => {
+                        log::warn!("ws media: desktop resize refused: {reason}");
+                        if let Some((cw, ch)) = crate::dispatch::display::current() {
+                            pipeline.settings.set_resolution(cw, ch);
+                        }
+                    }
+                    Err(join) => log::warn!("ws media: desktop resize task failed: {join}"),
+                }
+            }
+            #[cfg(windows)]
+            {
+                pipeline.settings.set_resolution(w, h);
+                log::info!("ws media: resolution -> {w}x{h}");
+            }
         }
         Action::SetBitrate(kbps) => {
             pipeline.handle.set_bitrate_override(kbps);
@@ -1575,6 +1622,41 @@ where
             // 只在这里盖，不在门禁里盖：门禁也被 `SETTINGS`/`pong` 问，那样一条
             // 只会回 `pong` 的死会话会被永远喂热。
             pipeline.note_input();
+            // #126 diagnostic: print the *client's own coordinate space* once a
+            // second for absolute moves. Pointer-offset reports are otherwise
+            // unresolvable from this side: the injector is exact (`m,200,150` →
+            // `XQueryPointer` 200,150), so the only open question is whether the
+            // page numbers its coordinates in the frame's space or in its own
+            // window's. This line answers it in one click: an `m` whose x/y sit
+            // above the frame size means the page is in a bigger space and the
+            // mapping must divide by that, not by the frame.
+/// #126: 指针坐标空间探针的限流（每秒最多一条）。
+static PROBE_M: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+            // #126 指针坐标空间探针：每秒最多一条，只打绝对移动。
+            // 服务端注入本身是准的（m,200,150 -> XQueryPointer 200,150），
+            // 剩下唯一未知的是"页面按哪个空间编号"：帧的 1280x720，还是它自己
+            // 视频框的 1710x794。点一下右下角看这条日志就能定性。
+            if let Some(rest) = raw.strip_prefix("m,") {
+                let slot = PROBE_M.get_or_init(|| std::sync::Mutex::new(None));
+                let due = {
+                    let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    let fresh = matches!(*g, Some(t) if t.elapsed().as_secs_f32() < 1.0);
+                    if fresh {
+                        false
+                    } else {
+                        *g = Some(std::time::Instant::now());
+                        true
+                    }
+                };
+                if due {
+                    let (fw, fh) = pipeline.settings.transmitted();
+                    let (rw, rh) = (pipeline.settings.width(), pipeline.settings.height());
+                    let clean: String = rest.chars().filter(|c| !c.is_control()).collect();
+                    log::info!("ws media: input m=[{clean}] frame={fw}x{fh} request={rw}x{rh}");
+                }
+            }
             input.handle_line(&raw);
         }
         other => log::debug!("ws media: ignoring `{:?}`", other),

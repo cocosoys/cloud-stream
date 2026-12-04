@@ -15,10 +15,10 @@
 //! residual twice, so the reference chain drifts frame by frame — visible as
 //! colour smear / ghosting on any moving content at a WouldBlock beat. The
 //! re-encode produces a genuine repeat frame (residual ~0 against an identical
-//! reference) and is capped by `REPEAT_ENCODE_MAX` consecutive frames per new
-//! frame, so an idle desktop never burns the encoder forever: past the cap the
-//! loop simply sends nothing, which leaves the reference chain intact (a
-//! missing frame is invisible, a mismatched one is corruption).
+//! reference) and keeps running while the gate is open (#7/M7 removed the old
+//! 600-frame ceiling: a still game menu went silent and the page read 0 fps on
+//! a picture that simply was not changing). A wedged capturer is reported by
+//! the `still=` watchdog instead of being traded for a dead stream.
 //!
 //! #70 pointer lock (server-composited cursor): in gaming mode the frontend
 //! hides its own pointer and asks the server to draw the OS one
@@ -56,6 +56,9 @@
 //! The shared statistics behind the gate use a `std::sync::Mutex` so the blocking
 //! worker can update counters without crossing an await.
 
+/// #7 (M7): `CLIENT_FRAME_ACK` backpressure state.
+pub mod ack;
+
 // 双平台切开（M1）：Windows 实现原样保留在 audio_win.rs，Linux 走同签名空实现。
 #[cfg(windows)]
 #[path = "audio_win.rs"]
@@ -81,7 +84,6 @@ pub mod pixel;
 pub mod qos;
 pub mod raw;
 pub mod sample_map;
-pub mod scale;
 pub mod screenshot;
 pub mod settings;
 pub mod shared;
@@ -93,7 +95,6 @@ pub use cursor::{cursor_data, cursor_info, cursor_png_b64, cursor_pos, draw_curs
 pub use encoder::VideoEncoder;
 pub use fanout::{SinkCounters, SinkHandle, VideoFanout};
 pub use sample_map::video_frame_to_chunks;
-pub use scale::bgra_scale;
 pub use settings::{StreamPrefs, StreamSettings};
 pub use shared::{DisplayKey, PipelineRegistry, SharedPipeline, LEASE_ADOPT_IDLE};
 use settings::RateControl;
@@ -119,15 +120,19 @@ const CAPTURE_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const DXGI_RECOVERY_LIMIT: u32 = 3;
 /// Sliding window for the DXGI rebuild counter.
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
-/// #62: consecutive repeat (WouldBlock) frames that may be re-encoded before
-/// the loop stops sending and waits for a real frame. #63 raised this from 8 to
-/// 600 after measuring: DXGI yields a real frame only when the desktop changes
-/// (an idle desktop produced ~2 new frames/s), so the repeat path *is* what
-/// holds the output cadence. With the cap at 8 the browser's fps counter
-/// collapsed to 10-16 on a static screen. A repeat re-encode costs ~4 ms at
-/// 720p, i.e. ~25% of one core at 60 fps — affordable on this host, and 600
-/// keeps a hard bound (10 s at 60 fps) instead of an unbounded loop.
-const REPEAT_ENCODE_MAX: u32 = 600;
+/// #7 (M7): how long a completely still desktop may ride the repeat path
+/// before the loop says so in the log. Replaces the old `REPEAT_ENCODE_MAX`
+/// frame *ceiling*: stopping repeats after 600 frames (10 s at 60 fps) meant a
+/// game menu left alone went silent — the page's fps meter read 0 on a picture
+/// that was simply not changing, and every reconnect/resize had to wait for
+/// the desktop to move. Upstream keeps coding still frames for as long as the
+/// session is open; a genuinely wedged capturer is a different fault and is
+/// reported (`still=` in the stats line, one warning line per period) instead
+/// of being silently traded for a dead stream.
+const STILL_WARN_PERIOD: Duration = Duration::from_secs(30);
+// #7 (M7): the backpressure window and the "does this viewer still speak"
+// horizon live in `pipeline::ack`, next to the per-downlink table they apply
+// to (`ack::ACK_WINDOW`, `ack::ACK_STALE_MS`).
 /// #62: minimum spacing between forced keyframes. The browser sends a PLI for
 /// every lost frame, and a keyframe is much larger than a P-frame, so an
 /// unthrottled response re-creates the loss that triggered it (PLI storm ->
@@ -736,28 +741,18 @@ fn run_blocking_loop(
         // native display 1:1 (no scaling); an explicit request turns the native
         // frame into a scaler target below.
         settings.seed_native(src_w, src_h);
-        // #66: an explicit client resolution is clamped to the native display —
-        // a 3840x2160 request on this 1718x926 desktop only burns the scaler
-        // (~65 ms/frame measured) and the encoder on pixels that carry no extra
-        // detail. Both the encoder open and the per-beat target use the clamp, so
-        // the pair never rebuilds in a loop.
+        // 铁律：桌面尺寸 = 客户端请求尺寸。这里不再把请求钳到原生屏
+        // （那是"缩减画面塞进小屏"的老路线，缩放的代价与指针偏移都由它来）。
+        // 桌面已经由 `dispatch::display::apply` 改好，采集重开后两者自然相等；
+        // 若此刻还不等，交给 beat 里的重建判定去等，而不是先拿旧尺寸编一轮。
         let (req_w, req_h) = (settings.width(), settings.height());
-        let (enc_w, enc_h) = (req_w.min(src_w).max(1), req_h.min(src_h).max(1));
-        if (enc_w, enc_h) != (req_w, req_h) {
+        let (enc_w, enc_h) = (req_w.max(1), req_h.max(1));
+        if (src_w, src_h) != (req_w, req_h) {
             log::info!(
-                "client resolution {req_w}x{req_h} clamped to the native display \
-                 {enc_w}x{enc_h} (no upscale)"
+                "capture is still {src_w}x{src_h} while the desktop should be {req_w}x{req_h}: \
+                 opening at the requested size and rebuilding if the capture lags"
             );
         }
-        // #68 — MANDATORY SIDE EFFECT OF THE CLAMP ABOVE.
-        // The clamp changes what the browser actually receives, so it must be
-        // published as the *transmitted* geometry. `WinInputSink` converts the
-        // frontend's frame-pixel pointer coordinates (`m,x,y`, which the
-        // webclient derives from `videoWidth/videoHeight`) into screen pixels by
-        // dividing by this size. If it is missing, the sink falls back to the
-        // un-clamped request (3840x2160) and every click lands at
-        // 1718/3840 = 44.7 % of the intended position — the #68 cursor offset.
-        // Never delete this call without giving input mapping another source.
         settings.set_output(enc_w, enc_h);
         let mut encoder = match VideoEncoder::new(
             enc_w,
@@ -791,6 +786,18 @@ fn run_blocking_loop(
         // under 1 Mbps are exactly the corruption seen in the field).
         encoder.set_bitrate_kbps(bitrate_for(cfg.bitrate_kbps, settings.fps()));
 
+        // #7 (M7): a still-screen still emits **one frame per cadence** while
+        // a game session is open. Upstream words it as "streaming mode sends
+        // on every cadence; a still picture is coded as an almost-empty frame"
+        // — the page's decoder is already running against the stream's fps and
+        // `fps / repeat_every` halves the only rate a static menu ever shows.
+        // Desktop (non-game) sessions keep the throttle: there the point of a
+        // repeat is telemetry and a pointer repaint, not fluidity.
+        let repeat_every = if cfg.game_enabled {
+            1
+        } else {
+            cfg.repeat_every.max(1)
+        };
         let outcome = run_inner_beat(
             tx.clone(),
             handle.clone(),
@@ -798,7 +805,7 @@ fn run_blocking_loop(
             encoder,
             settings.clone(),
             cfg.bitrate_kbps,
-            cfg.repeat_every.max(1),
+            repeat_every,
             cfg.keyframe_period(),
             cfg.dump_frame.clone(),
             &mut abnormal,
@@ -875,7 +882,6 @@ fn run_inner_beat(
     let mut mid_data: Vec<u8> = Vec::new();
     // #50 scaling scratch: scaled BGRA, reused across beats (#65 dropped the
     // native copy — the captured buffer is already owned and mutable).
-    let mut scaled_buf: Vec<u8> = Vec::new();
     // #51 cursor state: identity cache (bitmap re-captured only on handle
     // change) + the last emitted id so hide transitions fire once.
     let mut cursor_cache: Option<CursorData> = None;
@@ -912,7 +918,16 @@ fn run_inner_beat(
     // (a real repeat frame) so the VP8 reference chain stays valid; the two
     // buffers are swapped instead of copied, so this costs nothing per frame.
     let mut last_yuv: Vec<u8> = Vec::new();
-    let mut repeat_budget: u32 = 0;
+    // #7 (M7): consecutive WouldBlock beats — the still-desktop watchdog.
+    let mut still_beats: u64 = 0;
+    let mut still_mark = Instant::now();
+    // #7 (M7): `CLIENT_FRAME_ACK` backpressure bookkeeping — the newest acks
+    // epoch seen, and how many still frames went out since the last one.
+    // #7 (M7): the still payload from the last block-skip encode. Re-sending it
+    // is idempotent (no residual is carried), so the second and later still
+    // beats cost a clone instead of an encode. Cleared by anything that
+    // changes the picture: a new frame, a forced keyframe, a cursor repaint.
+    let mut still_reuse: Option<base::message_proto::VideoFrame> = None;
     // #64: WouldBlock-beat counter for repeat throttling (one repeat per
     // `repeat_every` WouldBlock beats).
     let mut repeat_beat_skip: u32 = 0;
@@ -932,6 +947,11 @@ fn run_inner_beat(
     // #63: loop-rate / frame-count probe (see `STATS_LOG_INTERVAL`).
     let mut beats: u64 = 0;
     let mut prev_counters = FrameCounters::default();
+    // #7 (M7): baselines for the window-averaged encode costs in the log line.
+    let mut prev_encode_ms: f64 = 0.0;
+    let mut prev_encode_n: u64 = 0;
+    let mut prev_repeat_ms: f64 = 0.0;
+    let mut prev_repeat_n: u64 = 0;
     // #70: baseline for the `m2` traffic diffed into each stats line.
     let mut prev_rel_events: u64 = 0;
     let mut prev_rel_pixels: i64 = 0;
@@ -998,6 +1018,26 @@ fn run_inner_beat(
     // and therefore the clamp; keeping it here means the pointer mapping and the
     // encoder can never disagree (see the long note in `run_blocking_loop`).
     settings.set_output(enc_w, enc_h);
+    // #131: the session's first `r,WxH` can land *between* the encoder open in
+    // the caller and this line — attach and the first resolution message are two
+    // frames on the same socket. The caller then builds a 1920x1080 encoder and
+    // this loop immediately feeds it 1710x794, so **every** encode fails with
+    // libvpx's `len not enough`: 30 errors/s, 0 fps, and no other symptom (the
+    // captured picture, the scaler cost and the loop rate all look healthy).
+    // Rebuild once now that the target has settled; the caller reopens at it.
+    {
+        let fmt = encoder.yuvfmt();
+        if (fmt.w as u32, fmt.h as u32) != (enc_w, enc_h) {
+            log::warn!(
+                "encoder is {}x{} but the loop targets {enc_w}x{enc_h} (resolution changed during open): rebuilding once",
+                fmt.w,
+                fmt.h
+            );
+            return InnerOutcome::Rebuild {
+                from_gdi: worker.is_gdi(),
+            };
+        }
+    }
     // The fps the cadence was last aligned to; a change re-bases the deadline.
     let mut last_fps = settings.fps();
     let mut spf = settings.spf();
@@ -1042,15 +1082,35 @@ fn run_inner_beat(
         beats += 1;
         let since_log = last_stats_log.elapsed();
         if since_log >= STATS_LOG_INTERVAL {
-            let (c, enc_ms, pipe_ms) = {
+            let (c, pipe_ms, enc_ms_tot, enc_n_tot, rep_ms_tot, rep_n_tot) = {
                 let guard = stats.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     guard.counters,
-                    guard.encode_timing.avg_ms(),
                     guard.pipeline_timing.avg_ms(),
+                    guard.encode_ms_total,
+                    guard.encode_n_total,
+                    guard.repeat_ms_total,
+                    guard.repeat_n_total,
                 )
             };
             let d = |now: u64, before: u64| now.saturating_sub(before);
+            // #7 (M7): window averages, not lifetime averages. `enc_avg` used to
+            // be pinned by the one 600 ms startup keyframe (a static desktop
+            // then reported 37.6 ms forever); `enc_rep` likewise kept 6.1 ms
+            // after the last real encode. Both now come from Δtotal/Δcount and
+            // read 0.0 when nothing was encoded in the window.
+            let enc_n_win = d(enc_n_tot, prev_encode_n);
+            let enc_ms_win = if enc_n_win > 0 && enc_ms_tot >= prev_encode_ms {
+                (enc_ms_tot - prev_encode_ms) / enc_n_win as f64
+            } else {
+                0.0
+            };
+            let rep_n_win = d(rep_n_tot, prev_repeat_n);
+            let rep_ms_win = if rep_n_win > 0 && rep_ms_tot >= prev_repeat_ms {
+                (rep_ms_tot - prev_repeat_ms) / rep_n_win as f64
+            } else {
+                0.0
+            };
             let cap_avg = if cap_wait_n > 0 {
                 cap_wait_sum / cap_wait_n as f64
             } else {
@@ -1102,11 +1162,13 @@ fn run_inner_beat(
                     None => format!("{:+.0}ms/{}fix", r.skew_ms, r.fixes),
                 })
                 .unwrap_or_else(|| "-".to_owned());
+            let ack_now = ack::snapshot();
             log::info!(
                 "pipeline {:.1}s: loop={:.1}Hz new={} repeat={} skip={} wb={} inv={} cap_err={} \
                  enc_ok={} enc_no_out={} enc_err={} ws_err={} cap_wait={:.2}ms poll={:.2}ms conv={:.2}ms \
-                 enc_avg={:.1}ms pipe_avg={:.1}ms scale={} carry={} paint={} on={} m={} m2={} dm={} pm={} \
-                 ms={} pin={} clip={} dmax={} av={} kf={}",
+                 enc_avg={:.1}ms enc_rep={:.1}ms pipe_avg={:.1}ms scale={} carry={} paint={} on={} m={} m2={} dm={} pm={} \
+                 ms={} pin={} clip={} dmax={} av={} kf={} gate={} still={} ackheld={} ackgap={} ackdn={} ackskip={} \
+                 rep_reuse={}",
                 since_log.as_secs_f64(),
                 beats as f64 / since_log.as_secs_f64(),
                 d(c.new_frames, prev_counters.new_frames),
@@ -1122,7 +1184,8 @@ fn run_inner_beat(
                 cap_avg,
                 CAPTURE_POLL.as_secs_f64() * 1000.0,
                 conv_avg,
-                enc_ms,
+                enc_ms_win,
+                rep_ms_win,
                 pipe_ms,
                 last_scale,
                 last_copy,
@@ -1137,8 +1200,19 @@ fn run_inner_beat(
                 clipped.saturating_sub(prev_clip),
                 dmax,
                 av,
-                d(c.key_frames, prev_counters.key_frames)
+                d(c.key_frames, prev_counters.key_frames),
+                d(c.gate_closed, prev_counters.gate_closed),
+                still_beats,
+                ack_now.held_ms,
+                ack_now.since_ack,
+                ack_now.slots,
+                d(c.ack_skipped, prev_counters.ack_skipped),
+                d(c.repeat_reused, prev_counters.repeat_reused)
             );
+            prev_encode_ms = enc_ms_tot;
+            prev_encode_n = enc_n_tot;
+            prev_repeat_ms = rep_ms_tot;
+            prev_repeat_n = rep_n_tot;
             prev_counters = c;
             prev_abs_events = abs_events;
             prev_rel_events = rel_events;
@@ -1271,10 +1345,7 @@ fn run_inner_beat(
             );
             encoder.force_keyframe();
             last_keyframe = Some(Instant::now());
-            // Same reason as the PLI path: an exhausted repeat budget means an
-            // idle desktop sends nothing, and a forced keyframe with no encode
-            // to ride on would wait for the desktop to change.
-            repeat_budget = REPEAT_ENCODE_MAX;
+            still_reuse = None;
         }
         // #53: PLI/FIR from the browser -> force the next encode to a keyframe
         // so the receiver re-anchors its reference chain after packet loss.
@@ -1305,10 +1376,7 @@ fn run_inner_beat(
                 last_keyframe = Some(Instant::now());
                 log::info!("client PLI/FIR: forcing keyframe");
                 encoder.force_keyframe();
-                // #62: an exhausted repeat budget means an idle desktop sends
-                // nothing; a forced keyframe must still find an encode to ride
-                // on, otherwise a PLI during a still picture is never answered.
-                repeat_budget = REPEAT_ENCODE_MAX;
+                still_reuse = None;
             } else {
                 log::debug!(
                     "PLI coalesced: a keyframe went out less than {keyframe_gap:?} ago"
@@ -1343,11 +1411,21 @@ fn run_inner_beat(
         // #50: re-read the live targets every beat (lock-free atomics).
         spf = settings.spf();
         let cur_fps = settings.fps();
-        // #66: same clamp as the open path (see `run_blocking_loop`).
-        let (tw, th) = (
-            settings.width().min(src_w).max(1),
-            settings.height().min(src_h).max(1),
-        );
+        // 铁律：帧尺寸 = 桌面尺寸 = 客户端请求尺寸。
+        //
+        // 桌面由 `dispatch::display::apply`（RandR CreateMode）真改，采集随之
+        // 重开；缩放在这条链路上不存在。所以这里不再有 `min(request, native)`
+        // 那种"把画面压进小屏"的钳位 —— 只要两者还没对齐，唯一正确的动作是
+        // 重建采集，而不是拿旧尺寸硬编（那会让指针空间与帧尺寸吵架）。
+        let (tw, th) = (src_w.max(1), src_h.max(1));
+        if (settings.width(), settings.height()) != (tw, th) {
+            log::info!(
+                "desktop is {tw}x{th} but the client asked {}x{}: rebuilding capture (the resize lands on reopen)",
+                settings.width(),
+                settings.height()
+            );
+            return InnerOutcome::Rebuild { from_gdi: worker.is_gdi() };
+        }
         if cur_fps != last_fps {
             log::info!(
                 "client requested {}: cadence re-based",
@@ -1418,6 +1496,7 @@ fn run_inner_beat(
         // Gate closed: idle beat without touching the capturer or encoder; the
         // deadline keeps advancing so a resume lands on a clean cadence.
         if !handle.is_on() {
+            bump(&stats, |s| s.counters.gate_closed += 1);
             if spf.is_zero() {
                 // Uncapped: the mailbox still holds the frame that was pending
                 // when the gate closed, so waiting on it would return at once
@@ -1576,6 +1655,22 @@ fn run_inner_beat(
             // intentionally yields nothing while the screen is static (an MC main
             // menu can sit still for many seconds). That is normal, not a fault.
             bump(&stats, |s| s.counters.would_block += 1);
+            still_beats += 1;
+            if still_mark.elapsed() >= STILL_WARN_PERIOD {
+                log::warn!(
+                    "still desktop: {} WouldBlock beats in {:.1}s with no new frame \
+                     (repeat path carrying the cadence; enc_rep={:.1}ms)",
+                    still_beats,
+                    still_mark.elapsed().as_secs_f64(),
+                    stats
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .repeat_encode_timing
+                        .avg_ms()
+                );
+                still_beats = 0;
+                still_mark = Instant::now();
+            }
             // #70 — THE POINTER-LOCK CASE, do not delete.
             // In gaming mode the frontend hides its own pointer and asks the
             // server to composite the OS one (`SET_NATIVE_CURSOR_RENDERING,1`).
@@ -1618,16 +1713,35 @@ fn run_inner_beat(
                             // holds what was encoded last, `yuv` is scratch.
                             std::mem::swap(&mut yuv, &mut last_yuv);
                             let pts = start.elapsed().as_millis() as i64;
-                            match encoder.encode(EncodeInput::YUV(&last_yuv), pts) {
+                            let rep_start = Instant::now();
+                            let rep_result = encoder.encode(EncodeInput::YUV(&last_yuv), pts);
+                            let rep_ms = rep_start.elapsed().as_secs_f64() * 1000.0;
+                            match rep_result {
                                 Ok(Some(encoded)) => {
                                     bump(&stats, |s| {
                                         s.counters.repeat_ok += 1;
                                         s.counters.repeat_frames += 1;
                                         s.last_sample_at = Some(std::time::Instant::now());
+                                        s.repeat_encode_timing.add(rep_ms); s.repeat_ms_total += rep_ms; s.repeat_n_total += 1;
                                     });
-                                    forward_chunks(&tx, encoded, &stats, &handle, beat);
+                                    // #128: a repeat beat before the first new frame has no
+                        // snapshot to re-encode (`pristine_bgra` is only filled by
+                        // the new-frame path). Encoding the empty buffer made
+                        // libvpx answer "len not enough" on every beat, so a
+                        // session opened on a still screen logged 30 errors/s and
+                        // pushed nothing. Count it as a skip instead — the first
+                        // damaged frame fills the snapshot and repeats resume.
+                        if pristine_bgra.is_empty() {
+                            bump(&stats, |s| s.counters.repeat_skipped += 1);
+                            settle_beat(&worker, &mut next_deadline, spf);
+                            continue;
+                        }
+                        forward_chunks(&tx, encoded, &stats, &handle, beat);
                                     last_paint = want;
                                     cursor_repaints += 1;
+                                    // 光标移动后参考帧里已经有新指针位置，旧的
+                                    // 静止载荷（无指针/旧位置）不能再复用。
+                                    still_reuse = None;
                                     // #106: JPEG 观众在静态桌面上靠这一条活着 ——
                                     // WouldBlock 是"桌面没变"，不是"没有画面"。
                                     publish_raw(settings.display(), &cursor_buf, tw, th);
@@ -1657,9 +1771,10 @@ fn run_inner_beat(
             // against the decoder's reference frame (colour smear on any
             // moving content); a fresh encode of identical input yields a
             // near-empty residual and keeps the chain exact.
-            // #63: the budget is large (600) because this path is what keeps
-            // the frame cadence alive on a static desktop — see
-            // `REPEAT_ENCODE_MAX`.
+            // #7 (M7): this path *is* the cadence on a static desktop, so it
+            // runs for as long as the gate is open — the still-frame cost is
+            // measured separately (`enc_rep=` in the stats line) and a
+            // long-unmoving screen is reported once per `STILL_WARN_PERIOD`.
             // #64: throttle to one repeat per `repeat_every`
             // WouldBlock beats. On an idle desktop the un-throttled path
             // emitted ~54 repeat frames/s; the browser's software VP8
@@ -1672,30 +1787,79 @@ fn run_inner_beat(
                 settle_beat(&worker, &mut next_deadline, spf);
                 continue;
             }
-            if repeat_budget > 0 && !last_yuv.is_empty() {
-                repeat_budget -= 1;
-                let pts = start.elapsed().as_millis() as i64;
-                match encoder.encode(EncodeInput::YUV(&last_yuv), pts) {
-                    Ok(Some(encoded)) => {
-                        bump(&stats, |s| {
-                            s.counters.repeat_ok += 1;
-                            s.counters.repeat_frames += 1;
-                            s.last_sample_at = Some(std::time::Instant::now());
-                        });
-                        forward_chunks(&tx, encoded, &stats, &handle, beat);
-                        // #106: 同上 —— 一条重复帧也是"现在屏幕上是什么"，JPEG 没有
-                        // 参考链，重发一张一模一样的画面正是它需要的。
-                        if cursor_on && !cursor_buf.is_empty() {
-                            publish_raw(settings.display(), &cursor_buf, tw, th);
-                        } else {
-                            publish_raw(settings.display(), &pristine_bgra, tw, th);
-                        }
+            // #7 (M7): `CLIENT_FRAME_ACK` backpressure. A client that has not
+            // acknowledged anything for more than `ACK_WINDOW` still frames is
+            // behind; pushing more still frames into it only pays for encodes
+            // it will drop. Nothing is lost: the picture is not changing, and
+            // the very next real frame resets the count below.
+            // 裁决在 `pipeline::ack`：只有"所有还在回执的下行都落后了"才停发。
+            // 从未回执的下行不在这张表里，也就不构成否决 —— 它照旧收帧。
+            if ack::behind() {
+                bump(&stats, |s| s.counters.ack_skipped += 1);
+                settle_beat(&worker, &mut next_deadline, spf);
+                continue;
+            }
+            // 这一拍要发一条静止帧：表里每个活跃下行都再落后一帧，直到它回执。
+            ack::note_frame();
+            if !last_yuv.is_empty() {
+                // #7 (M7) — 复用上一帧的静止载荷。
+                //
+                // 块级 skip 的帧里**没有任何残差**：每个块都是"照抄参考帧"。
+                // 所以把同一段码流再发一次是幂等的 —— 解码器再解一遍，重建出
+                // 的仍是同一幅参考图，不会像普通 P 帧那样把残差叠两次（R2 的
+                // 色污只针对带残差的帧）。于是静止桌面上真正需要编码的只有
+                // 第一次那 2 ms，之后每一拍都是 memcpy + 发送。
+                //
+                // `still_reuse` 只在"画面确实没变"时才存在：新帧、强制关键帧、
+                // 光标重绘都会把它清掉（见各分支）。
+                if let Some(frame) = still_reuse.clone() {
+                    forward_chunks(&tx, frame, &stats, &handle, beat);
+                    bump(&stats, |s| {
+                        s.counters.repeat_ok += 1;
+                        s.counters.repeat_frames += 1;
+                        s.counters.repeat_reused += 1;
+                        s.last_sample_at = Some(std::time::Instant::now());
+                    });
+                    // #106: 同上 —— 一条重复帧也是"现在屏幕上是什么"，JPEG 没有
+                    // 参考链，重发一张一模一样的画面正是它需要的。
+                    if cursor_on && !cursor_buf.is_empty() {
+                        publish_raw(settings.display(), &cursor_buf, tw, th);
+                    } else {
+                        publish_raw(settings.display(), &pristine_bgra, tw, th);
                     }
-                    Ok(None) => bump(&stats, |s| s.counters.repeat_skipped += 1),
-                    Err(err) => {
-                        log::warn!("repeat encode failed: {err:#}");
-                        bump(&stats, |s| s.counters.encode_err += 1);
-                        repeat_budget = 0;
+                } else {
+                    let pts = start.elapsed().as_millis() as i64;
+                    let rep_start = Instant::now();
+                    // #7 (M7): a repeat encodes a frame identical to the reference,
+                    // so every block is marked inactive — a block-level skip, not
+                    // a second full residual pass.
+                    let rep_result = encoder.encode_still(EncodeInput::YUV(&last_yuv), pts);
+                    let rep_ms = rep_start.elapsed().as_secs_f64() * 1000.0;
+                    match rep_result {
+                        Ok((Some(encoded), skipped_blocks)) => {
+                            // 只有确认走了块级 skip 才允许复用：回退到整帧编码
+                            // 的载荷带残差，重发会让参考链漂移。
+                            if skipped_blocks {
+                                still_reuse = Some(encoded.clone());
+                            }
+                            bump(&stats, |s| {
+                                s.counters.repeat_ok += 1;
+                                s.counters.repeat_frames += 1;
+                                s.last_sample_at = Some(std::time::Instant::now());
+                                s.repeat_encode_timing.add(rep_ms); s.repeat_ms_total += rep_ms; s.repeat_n_total += 1;
+                            });
+                            forward_chunks(&tx, encoded, &stats, &handle, beat);
+                            if cursor_on && !cursor_buf.is_empty() {
+                                publish_raw(settings.display(), &cursor_buf, tw, th);
+                            } else {
+                                publish_raw(settings.display(), &pristine_bgra, tw, th);
+                            }
+                        }
+                        Ok((None, _)) => bump(&stats, |s| s.counters.repeat_skipped += 1),
+                        Err(err) => {
+                            log::warn!("repeat encode failed: {err:#}");
+                            bump(&stats, |s| s.counters.encode_err += 1);
+                        }
                     }
                 }
             } else {
@@ -1708,8 +1872,11 @@ fn run_inner_beat(
 
         // New frame resets the repeat / fatal counters.
         gdi_err = 0;
-        repeat_budget = REPEAT_ENCODE_MAX;
+        still_beats = 0;
+        still_mark = Instant::now();
         repeat_beat_skip = 0;
+        // 画面变了：上一帧的静止载荷不再代表屏幕。
+        still_reuse = None;
         let _ = captured.seq;
 
         // #50+#51+#63: convert to YUV. The scale/convert reads straight off the
@@ -1722,12 +1889,11 @@ fn run_inner_beat(
         // `cursor` / `cursor_on` were resolved above, before the WouldBlock
         // branch, so both paths composite the same pointer.
         let native_len = (src_w * src_h * 4) as usize;
-        let scale_needed = (src_w, src_h) != (tw, th);
         // Informational only (the `carry=` field of the stats line): whether a
         // native-size staging copy was needed for the cursor composite or the
         // #60 dump. The target-size snapshot above is not reported here.
         let need_native_copy = cursor_on || dump_frame.is_some();
-        last_scale = scale_needed;
+        last_scale = false;
         last_copy = need_native_copy;
 
         // #62: the buffer length is the only cheap invariant here, and
@@ -1762,60 +1928,24 @@ fn run_inner_beat(
         yuv_target.w = tw as usize;
         yuv_target.h = th as usize;
 
-        let conv_result = if scale_needed {
-            scaled_buf.resize((tw * th * 4) as usize, 0);
-            bgra_scale(
-                &captured.data,
-                src_w as usize,
-                src_h as usize,
-                &mut scaled_buf,
-                tw as usize,
-                th as usize,
+        // 桌面即帧：不再有缩放分支。`convert_to_yuv` 直接读采集缓冲，
+        // 光标合成也直接写在它上面（原来写"目标尺寸的副本"，是为缩放分支
+        // 准备的；1:1 之后那份副本只剩 `pristine_bgra` 快照本身）。
+        keep_pristine(&mut pristine_bgra, &captured.data);
+        pristine_w = src_w;
+        pristine_h = src_h;
+        if cursor_on {
+            last_paint = paint_cursor_state(
+                &mut captured.data,
+                src_w,
+                src_h,
+                src_w,
+                src_h,
+                cursor.as_ref(),
             );
-            // #57: composite only when the frontend handed pointer rendering
-            // over (pointer lock); otherwise it draws its native cursor and a
-            // second composited pointer would appear.
-            // #70: the cursor-free snapshot is taken on **every** new frame,
-            // even while `cursor_on` is false — see the note on
-            // `pristine_bgra` above. Cost is one target-size memcpy (≈0.6 ms at
-            // 1718x926 on this VM), already accounted for in the `conv=`
-            // figure of the pipeline log line. Do not "optimise" it back
-            // behind `cursor_on`: that reintroduces the frozen pointer.
-            keep_pristine(&mut pristine_bgra, &scaled_buf);
-            pristine_w = tw;
-            pristine_h = th;
-            if cursor_on {
-                last_paint = paint_cursor_state(
-                    &mut scaled_buf,
-                    tw,
-                    th,
-                    src_w,
-                    src_h,
-                    cursor.as_ref(),
-                );
-            }
-            let scaled_pb = pixel::bgra(&scaled_buf, tw as usize, th as usize);
-            convert_to_yuv(&scaled_pb, yuv_target, &mut yuv, &mut mid_data)
-        } else {
-            // Same as the scaled branch: snapshot first, then paint the copy we
-            // actually encode (see #70 note above).
-            keep_pristine(&mut pristine_bgra, &captured.data);
-            pristine_w = src_w;
-            pristine_h = src_h;
-            if cursor_on {
-                last_paint = paint_cursor_state(
-                    &mut captured.data,
-                    src_w,
-                    src_h,
-                    src_w,
-                    src_h,
-                    cursor.as_ref(),
-                );
-            }
-            let pb_view =
-                pixel::bgra(&captured.data, src_w as usize, src_h as usize);
-            convert_to_yuv(&pb_view, yuv_target, &mut yuv, &mut mid_data)
-        };
+        }
+        let pb_view = pixel::bgra(&captured.data, src_w as usize, src_h as usize);
+        let conv_result = convert_to_yuv(&pb_view, yuv_target, &mut yuv, &mut mid_data);
         conv_sum += conv_start.elapsed().as_secs_f64() * 1000.0;
         conv_n += 1;
         if let Err(err) = conv_result {
@@ -1824,6 +1954,18 @@ fn run_inner_beat(
             worker.give_back(captured.data);
             settle_beat(&worker, &mut next_deadline, spf);
             continue;
+        }
+        {
+            // #129 诊断：一行看清"编码器要多大 / 我们给了多大"。
+            let need_i420 = (tw as usize * th as usize * 3) / 2;
+            log::debug!(
+                "enc dbg: frame={tw}x{th} yuvfmt={}x{} stride={:?} yuv_len={} need_i420={} scale=false",
+                yuvfmt.w,
+                yuvfmt.h,
+                yuvfmt.stride,
+                yuv.len(),
+                need_i420
+            );
         }
         let input = EncodeInput::YUV(&yuv);
         // `input` borrows `frame`/`yuv` through the encode call below; the live
@@ -1843,10 +1985,6 @@ fn run_inner_beat(
                     src_w as usize,
                     src_h as usize,
                 );
-                if (src_w, src_h) != (tw, th) {
-                    let dst_name = format!("post-{dump_idx:05}-{tw}x{th}.bmp");
-                    write_bgra_bmp(dir.join(dst_name), &scaled_buf, tw as usize, th as usize);
-                }
                 log::info!("#60 dump: {dump_idx} pre {src_w}x{src_h} + post {tw}x{th}");
             }
         }
@@ -1861,13 +1999,9 @@ fn run_inner_beat(
         }
 
         // #106: 旁路一帧原始像素给 JPEG 观众（没有订阅者时这是一次原子读）。
-        // 位置在 YUV 转换之后、缓冲归还之前：此时 `scaled_buf`/`captured.data`
-        // 是这一拍真正要编码的画面，光标也已经合成进去了。
-        if scale_needed {
-            publish_raw(settings.display(), &scaled_buf, tw, th);
-        } else {
-            publish_raw(settings.display(), &captured.data, src_w, src_h);
-        }
+        // 位置在 YUV 转换之后、缓冲归还之前：此时 `captured.data` 就是这一拍
+        // 真正要编码的画面，光标也已经合成进去了。
+        publish_raw(settings.display(), &captured.data, src_w, src_h);
 
         // #65: hand the native buffer back so the capture thread refills it in
         // place instead of allocating 6.4 MB per frame.
@@ -1881,7 +2015,7 @@ fn run_inner_beat(
                 let enc_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
                 bump(&stats, |s| {
                     s.counters.encode_no_output += 1;
-                    s.encode_timing.add(enc_ms);
+                    s.encode_timing.add(enc_ms); s.encode_ms_total += enc_ms; s.encode_n_total += 1;
                 });
                 None
             }
@@ -1890,7 +2024,7 @@ fn run_inner_beat(
                 let enc_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
                 bump(&stats, |s| {
                     s.counters.encode_err += 1;
-                    s.encode_timing.add(enc_ms);
+                    s.encode_timing.add(enc_ms); s.encode_ms_total += enc_ms; s.encode_n_total += 1;
                 });
                 None
             }
@@ -1908,7 +2042,7 @@ fn run_inner_beat(
                 s.counters.encoded_ok += 1;
                 // #93: stamped with the same lock as the counter it pairs with.
                 s.last_sample_at = Some(std::time::Instant::now());
-                s.encode_timing.add(enc_ms);
+                s.encode_timing.add(enc_ms); s.encode_ms_total += enc_ms; s.encode_n_total += 1;
                 s.pipeline_timing.add(pipeline_ms);
                 // #78: the live target, read from the encoder so a `vb,`
                 // override and an fps-scaled re-target both show up on the
@@ -2211,14 +2345,38 @@ fn settle_beat(worker: &CaptureWorker, next_deadline: &mut Instant, spf: Duratio
     // exact cadence. Skipped for very short beats so a 120 fps target never turns
     // into a busy loop.
     const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+    // #7 (M7) — damage pulls the next frame forward, the beat still owns the
+    // cadence. Upstream pixelflux words it as "a capture renders on its frame
+    // timer; damage/input can pull the *next* frame forward, with a budget".
+    // Without the pull, a frame that lands 1 ms after a beat waits out the
+    // whole 16.7 ms inside the mailbox: 60 fps on the wire, 60 Hz of *stale*
+    // pictures on the page. The pull is bounded to the last third of the
+    // interval, so the send rate can never exceed ~1.5x the target and the
+    // deadline itself stays where it was (the early start shifts phase, not
+    // rate). `has_frame` is a mutex + `is_some`, cheap enough to poll.
+    const PULL_LEAD_NUM: u32 = 35; // percent of spf
     let target = *next_deadline;
     let now = Instant::now();
+    let pull_lead = spf.mul_f32(PULL_LEAD_NUM as f32 / 100.0);
+    let pull_from = target.checked_sub(pull_lead).unwrap_or(target);
     if spf > SPIN_TAIL * 3 {
-        if now + SPIN_TAIL < target {
-            std::thread::sleep(target - now - SPIN_TAIL);
+        if now + SPIN_TAIL < pull_from {
+            std::thread::sleep(pull_from - now - SPIN_TAIL);
         }
+        // Coarse wait the rest of the way, but hand the beat over as soon as
+        // the capture side has something newer than the last encoded frame.
         while Instant::now() < target {
-            std::hint::spin_loop();
+            if worker.has_frame() {
+                break;
+            }
+            let left = target.saturating_duration_since(Instant::now());
+            if left > Duration::from_micros(600) {
+                std::thread::sleep(Duration::from_micros(600));
+            } else {
+                while Instant::now() < target {
+                    std::hint::spin_loop();
+                }
+            }
         }
     } else if now < target {
         std::thread::sleep(target - now);

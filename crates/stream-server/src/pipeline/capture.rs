@@ -28,7 +28,14 @@ use scrap::{Capturer, Display, Frame, TraitCapturer, TraitPixelBuffer};
 /// How long the worker blocks inside `frame()`. Long enough to stay off the CPU
 /// when the desktop is static, short enough that new content is picked up well
 /// inside one beat.
-pub const CAPTURE_POLL: Duration = Duration::from_millis(20);
+///
+/// #7 (M7): 20 ms was quantised to *more* than a 60 fps beat (16.7 ms), so the
+/// capture side could hand over a frame one full interval late — the beat then
+/// had nothing new to send and repeated, and the page showed 60 Hz of stale
+/// pictures. 4 ms keeps the damage poll well inside a 120 fps budget while a
+/// static desktop still costs only ~250 cheap `XDamage` wakeups/s (each one
+/// returns without reading the screen when nothing was damaged).
+pub const CAPTURE_POLL: Duration = Duration::from_millis(4);
 
 /// Holds the primary-display capturer for the loop's lifetime.
 pub struct CaptureSource {

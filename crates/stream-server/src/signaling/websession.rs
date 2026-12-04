@@ -1753,6 +1753,10 @@ pub(crate) fn surface_of(action: &Action) -> Option<EventKind> {
         Action::ClipboardRequest => EventKind::Clipboard(ClipOp::Read),
         Action::ClipboardChunk(_) => EventKind::Clipboard(ClipOp::Write),
         Action::InputStub(raw) => EventKind::Input(device_of(raw)),
+        // #7 (M7): a receipt report changes nothing on the host — it only
+        // tells the pipeline how far behind the client's decoder is. No
+        // surface, no policy, no lease: a viewer may report its own progress.
+        Action::FrameAck(..) => return None,
         Action::PongReply(_) | Action::Ignore(_) | Action::Unknown(_) => return None,
     })
 }
@@ -2119,11 +2123,17 @@ async fn arm_connected_notices(
             match action {
                 Action::StartVideo => {
                     pipeline_handle.start();
-                    log::debug!("START_VIDEO: capture gate opened");
+                    log::info!("#130 control: START_VIDEO -> capture gate opened");
                 }
                 Action::StopVideo => {
                     pipeline_handle.stop();
-                    log::debug!("STOP_VIDEO: capture gate closed");
+                    log::warn!("#130 control: STOP_VIDEO -> capture gate closed (video will be 0 fps until a START_VIDEO)");
+                }
+                // #7 (M7): same verb as the websockets path — record the
+                // client's receipt so the pipeline can back off on still
+                // frames. Nothing is answered and nothing on the host changes.
+                Action::FrameAck(fid, held) => {
+                    crate::pipeline::ack::record(fid, held);
                 }
                 Action::StatsOn => stats_on.store(true, Ordering::SeqCst),
                 Action::StatsOff => stats_on.store(false, Ordering::SeqCst),
@@ -2150,8 +2160,39 @@ async fn arm_connected_notices(
                     let _ = control.send_text(server_settings(&settings)).await;
                 }
                 Action::SetResolution(w, h) => {
-                    log::info!("client sets resolution -> {w}x{h}");
-                    settings.set_resolution(w, h);
+                    // Linux：`r,WxH` 先把桌面真改成这个尺寸，再把**生效值**写回
+                    // 设置（理由见 `http::ws_media` 同名分支：写回生效值，页面
+                    // 的指针空间才永远与帧尺寸一致）。Windows 维持原来的缩放语义。
+                    #[cfg(not(windows))]
+                    {
+                        match tokio::task::spawn_blocking(move || crate::dispatch::display::apply(w, h))
+                            .await
+                        {
+                            Ok(Ok(applied)) => {
+                                log::info!(
+                                    "client sets resolution -> {}x{} (desktop {}x{}, strategy={})",
+                                    applied.applied.0,
+                                    applied.applied.1,
+                                    applied.applied.0,
+                                    applied.applied.1,
+                                    applied.strategy
+                                );
+                                settings.set_resolution(applied.applied.0, applied.applied.1);
+                            }
+                            Ok(Err(reason)) => {
+                                log::warn!("client sets resolution -> {w}x{h}: refused: {reason}");
+                                if let Some((cw, ch)) = crate::dispatch::display::current() {
+                                    settings.set_resolution(cw, ch);
+                                }
+                            }
+                            Err(join) => log::warn!("resolution change task failed: {join}"),
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        log::info!("client sets resolution -> {w}x{h}");
+                        settings.set_resolution(w, h);
+                    }
                     let _ = control.send_text(server_settings(&settings)).await;
                 }
                 // #89: `dr,WxH` reflows the *host* desktop so the capture is
