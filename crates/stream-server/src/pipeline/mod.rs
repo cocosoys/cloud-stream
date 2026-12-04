@@ -84,6 +84,8 @@ pub mod pixel;
 pub mod qos;
 pub mod raw;
 pub mod sample_map;
+#[cfg(not(windows))]
+pub mod selkies_fb;
 pub mod screenshot;
 pub mod settings;
 pub mod shared;

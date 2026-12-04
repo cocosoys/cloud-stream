@@ -25,6 +25,9 @@ use std::time::Duration;
 
 use scrap::{Capturer, Display, Frame, TraitCapturer, TraitPixelBuffer};
 
+#[cfg(not(windows))]
+use crate::pipeline::selkies_fb;
+
 /// How long the worker blocks inside `frame()`. Long enough to stay off the CPU
 /// when the desktop is static, short enough that new content is picked up well
 /// inside one beat.
@@ -497,9 +500,154 @@ impl Drop for CaptureWorker {
     }
 }
 
+/// 采集后端选择：`CLOUD_STREAM_CAPTURE_BACKEND=framebuffer|scrap` 可以强制，
+/// 不设就按"能做零拷贝就做"（Linux 上先试 SELKIES-FRAMEBUFFER）。
+#[cfg(not(windows))]
+fn backend_preference() -> Option<String> {
+    std::env::var("CLOUD_STREAM_CAPTURE_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+}
+
 /// Capture thread body: open the display, then block in `frame()`, publish the
 /// newest pixels, wait for the beat to consume, repeat.
 fn run(shared: Arc<Shared>, display: u32) {
+    #[cfg(not(windows))]
+    {
+        let pref = backend_preference();
+        if pref.as_deref() != Some("scrap") && run_framebuffer(shared.clone(), display) {
+            return;
+        }
+    }
+    run_scrap(shared, display);
+}
+
+/// SELKIES-FRAMEBUFFER 采集循环：等 eventfd、按 tile 拷变化、发布。
+///
+/// 返回 `true` 表示这条路用上了（函数自己跑到底才返回）；`false` 表示没谈成，
+/// 调用方退回 scrap。**没有变化时不发布**：位图为空就是"这一帧和上一帧一样"，
+/// 与 scrap 的 `WouldBlock` 同义。
+#[cfg(not(windows))]
+fn run_framebuffer(shared: Arc<Shared>, display: u32) -> bool {
+    let display_name = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_owned());
+    let mut fb = match selkies_fb::Framebuffer::open(&display_name, display) {
+        Ok(fb) => fb,
+        Err(err @ selkies_fb::OpenError::Unsupported(_)) => {
+            log::info!("capture backend: {err}; using scrap (XShmGetImage + XDamage)");
+            return false;
+        }
+        Err(err) => {
+            log::warn!("capture backend: SELKIES-FRAMEBUFFER failed ({err}); using scrap");
+            return false;
+        }
+    };
+    let (mut width, mut height) = fb.dimensions();
+    shared.mark_ready(width, height, false);
+    log::info!("capture backend: SELKIES-FRAMEBUFFER {width}x{height} (memfd + tile bitmap + eventfd)");
+
+    // 与 scrap 路径同一条约定：缓冲区来自 `spare`，消费端用 `give_back` 还回来。
+    // 拿不回旧的（首帧、刚重建）就先空着，`read()` 会把位图整体置 1 做一次整屏拷贝。
+    let mut buf: Vec<u8> = shared.lock().spare.take().unwrap_or_default();
+    let mut stats = WindowStats::default();
+    let mut published_dims = (width, height);
+
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if shared.has_pending_error() {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let start = std::time::Instant::now();
+        match fb.read(CAPTURE_POLL, &mut buf) {
+            Ok(true) => {
+                stats.frames += 1;
+                stats.tiles += fb.last_tiles() as u64;
+                stats.us += start.elapsed().as_micros() as u64;
+                if stats.should_report() {
+                    stats.report();
+                }
+                let (w, h) = fb.dimensions();
+                if (w, h) != published_dims {
+                    log::warn!(
+                        "capture backend: screen resized {width}x{height} -> {w}x{h}; rebuilding the pipeline"
+                    );
+                    shared.mark_ready(w, h, false);
+                    let mut mb = shared.lock();
+                    if mb.error.is_none() {
+                        mb.error = Some((io::ErrorKind::Other, "framebuffer resized".to_owned()));
+                    }
+                    break;
+                }
+                shared.publish(w, h, std::mem::take(&mut buf));
+                let mut mb = shared.lock();
+                while mb.frame.is_some()
+                    && !shared.stop.load(Ordering::Relaxed)
+                    && mb.error.is_none()
+                {
+                    let (guard, _) = shared
+                        .consumed
+                        .wait_timeout(mb, CAPTURE_POLL)
+                        .unwrap_or_else(|p| p.into_inner());
+                    mb = guard;
+                }
+                buf = mb.spare.take().unwrap_or_default();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let mut mb = shared.lock();
+                if mb.error.is_none() {
+                    mb.error = Some((err.kind(), format!("{err}")));
+                }
+            }
+        }
+        let _ = (&mut width, &mut height);
+    }
+    log::info!("capture worker stopped");
+    true
+}
+
+/// 每 5 秒一行：读了多少帧、平均多少 tile、读一次花多长时间。
+#[cfg(not(windows))]
+#[derive(Default)]
+struct WindowStats {
+    frames: u64,
+    tiles: u64,
+    us: u64,
+    since: Option<std::time::Instant>,
+}
+
+#[cfg(not(windows))]
+impl WindowStats {
+    fn should_report(&mut self) -> bool {
+        match self.since {
+            None => {
+                self.since = Some(std::time::Instant::now());
+                false
+            }
+            Some(t) => t.elapsed() >= Duration::from_secs(5),
+        }
+    }
+
+    fn report(&mut self) {
+        let secs = self.since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001);
+        log::info!(
+            "selkies-fb 5.0s: frames={} sfr={:.1} tiles_avg={:.0} read={:.3}ms",
+            self.frames,
+            self.frames as f64 / secs,
+            if self.frames == 0 { 0.0 } else { self.tiles as f64 / self.frames as f64 },
+            self.us as f64 / self.frames.max(1) as f64 / 1000.0
+        );
+        *self = WindowStats {
+            since: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+    }
+}
+
+#[cfg(not(windows))]
+fn run_scrap(shared: Arc<Shared>, display: u32) {
     let mut source = match CaptureSource::open_at(display) {
         Ok(source) => source,
         Err(err) => {
