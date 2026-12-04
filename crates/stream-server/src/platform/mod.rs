@@ -24,6 +24,11 @@ pub mod taskbar;
 #[path = "taskbar_linux.rs"]
 pub mod taskbar;
 pub mod virtual_mic;
+// Linux 显示服务器（Xvfb）的能力检查与预备。Windows 分支没有对应物：那边
+// "显示模式"是操作系统原生能力（`ChangeDisplaySettingsEx`），Linux 要靠一个
+// 带补丁的 X server 才有同样的能力，所以"装/起之前先查环境"这件事必须自己做。
+#[cfg(not(windows))]
+pub mod xvfb;
 
 pub use host::node_name;
 pub use sysinfo::{HostSample, Sampler};

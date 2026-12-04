@@ -771,6 +771,14 @@ pub enum Verb {
     /// `error while loading shared libraries`" 是装完之后最常见的一次失败，
     /// 而那时屏幕上通常只有一句话、没有包名。
     Deps,
+    /// Linux 显示服务器能力（只读）：`xrandr` 报的 current/max、有没有
+    /// `SELKIES-FRAMEBUFFER`，以及"带补丁的 Xvfb 备好了没有"。
+    ///
+    /// 与 [`Verb::Deps`] 同一条口径：安装器收尾阶段调它，把"这台机器能不能把
+    /// 桌面改成客户端尺寸"变成一条可执行的判断，而不是运行起来之后靠偏移量反推。
+    Display,
+    /// 同上，但缺二进制时现场构建（`res/xvfb/build.sh`，2–4 分钟）。
+    DisplayBuild,
     /// 读配置文件里现在写着什么（只读，给配置表单用）。
     ConfigGet,
     /// 改配置：先留底，按键改写，校验通过才落盘。
@@ -787,6 +795,8 @@ impl Verb {
             "list" => Some(Self::List),
             "gc" => Some(Self::Gc),
             "deps" => Some(Self::Deps),
+            "display" => Some(Self::Display),
+            "display-build" | "display_build" | "displaybuild" => Some(Self::DisplayBuild),
             "config-get" | "config_get" | "configget" => Some(Self::ConfigGet),
             "config-set" | "config_set" | "configset" => Some(Self::ConfigSet),
             _ => None,
@@ -1379,6 +1389,25 @@ pub fn execute(request: &Request) -> i32 {
         },
 
         Verb::Deps => run_deps(json, request.to.as_deref()),
+
+        // Linux 显示服务器：`display` 只查，`display-build` 缺就编。Windows 上
+        // 这两个动词没有意义（显示模式是操作系统原生能力），明确说清楚而不是
+        // 假装通过 —— 一个恒返回 0 的检查比没有检查更危险。
+        Verb::Display | Verb::DisplayBuild => {
+            #[cfg(windows)]
+            {
+                if json {
+                    println!("{}", serde_json::json!({"ok": true, "note": "Windows 不需要"}));
+                } else {
+                    println!("display: Windows 用 ChangeDisplaySettingsEx，本检查不适用");
+                }
+                EXIT_OK
+            }
+            #[cfg(not(windows))]
+            {
+                crate::platform::xvfb::run_op(json, matches!(verb, Verb::DisplayBuild))
+            }
+        }
 
         Verb::Verify => match verify(&root, &backups, request.to.as_deref()) {
             Ok(report) => {
