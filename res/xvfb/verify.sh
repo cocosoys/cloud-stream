@@ -3,6 +3,7 @@
 #   1. 运行时改尺寸（RandR CreateMode，`maximum > current` 且能切）
 #   2. 假 vblank 跟随 `_FAKE_SCREEN_FPS`（Xvfb 自带的 `-fakescreenfps` 是地板）
 #   3. `SELKIES-FRAMEBUFFER` 扩展在场（memfd 共享帧缓冲）
+#   4. GLX 扩展在场（否则 MC 这类要 GL 的程序一起就 `Could not init GLX`）
 #
 # 用法：verify.sh <Xvfb 路径>       退出码 0 = 三种能力齐
 set -euo pipefail
@@ -47,5 +48,12 @@ after="$(nanos)"
 if [ -n "$before" ] && [ -n "$after" ] && [ "$before" != "$after" ]; then
   echo "  假 vblank：30 → $before MHz，144 → $after MHz → OK"
 else echo "  假 vblank：不变（before=$before after=$after）"; fail=1; fi
+
+if xdpyinfo -queryExtensions 2>/dev/null | grep -qi 'GLX'; then
+  echo "  GLX：在场 → OK"
+else
+  echo "  GLX：不在 —— 依赖缺（libglx-dev / libgl1-mesa-dri），MC 会倒在 Could not init GLX"
+  fail=1
+fi
 
 exit "$fail"

@@ -186,7 +186,14 @@ impl Conn {
         if !self.xtest {
             return false;
         }
-        unsafe { XTestFakeRelativeMotionEvent(self.dpy, dx, dy, 0) != 0 }
+        // 必须 XFlush：XTest 只是把请求排进客户端缓冲，不 flush 的话这条相对
+        // 位移会一直躺着，下一批事件才被带出去（实测：只发 m2 的那次视角原地不动，
+        // 换成 xdotool 立刻转）。这里显式刷出去，保证"一次 wsm2 = 一次转视角"。
+        unsafe {
+            let ok = XTestFakeRelativeMotionEvent(self.dpy, dx, dy, 0) != 0;
+            XFlush(self.dpy);
+            ok
+        }
     }
 
     fn motion(&self, x: i32, y: i32) {

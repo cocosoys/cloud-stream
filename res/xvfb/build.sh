@@ -48,6 +48,14 @@ if [ "${SKIP_DEPS:-0}" != "1" ]; then
   NEED_PKGS=(
     build-essential meson ninja-build pkg-config bison flex python3
     libpixman-1-dev libdrm-dev libgbm-dev libepoxy-dev libegl-dev libgl-dev
+    # GLX 的运行时依赖：只有 libgl-dev 时 meson 的 -Dglx=true 会被降级成 no，
+    # 编出来的 Xvfb 没有 GLX 扩展，MC 这类要 GL 的程序一启动就
+    # `LWJGLException: Could not init GLX`。libglx-dev（glvnd）+ mesa 的
+    # swrast DRI 驱动必须一起在，GLX 才是真的可用而不是只存在于编译期。
+    libglx-dev libopengl-dev libgl1-mesa-dri libglx-mesa0
+    # `dri.pc` 与 DRI 接口头在 mesa-common-dev 里（不是 libdrm-dev）；缺它时
+    # `-Dglx_dri=true` 直接报 "dri.pc was not found"，于是又退回没有 GLX 的构建。
+    mesa-common-dev libgl1-mesa-dev
     libxshmfence-dev libfontenc-dev libfreetype-dev libxkbcommon-dev libxkbfile-dev
     xtrans-dev x11proto-dev libxau-dev libxdmcp-dev
     libx11-dev libxext-dev libxi-dev libxtst-dev libxrender-dev libxfixes-dev
@@ -135,13 +143,30 @@ for p in "$PATCHES"/xvfb-*.patch "$PATCHES"/xlibre-*.patch; do
 done
 find . \( -name '*.rej' -o -name '*.orig' \) -print | head >&2
 
-if [ ! -d "$ROOT/build" ]; then
+# `glx_dri` 必须显式 true：它的默认值是 auto，而 auto 在本机解析成 false（缺
+# 一些 DRI 开发依赖时静默降级）。glx_dri=false 时服务器里只剩下 glvnd 那套
+# vendor 分发路径，Xvfb 起来后 GLX 扩展根本注册不上（`xdpyinfo` 24 个扩展里
+# 没有 GLX，MC 一启动就 `Could not init GLX`）。第一次构建就踩了这个坑。
+MESON_OPTS=(
+  --buildtype=release -Db_lto=false -Dwerror=false
+  -Dxvfb=true -Dxorg=false -Dxnest=false -Dxephyr=false -Dxfbdev=false
+  -Dxwin=false -Dxquartz=false
+  -Dglamor=true -Dglx=true -Dglx_dri=true -Dgbm=true -Ddri3=true -Ddri2=true -Dint10=false
+)
+if [ -d "$ROOT/build" ]; then
+  say "== meson reconfigure（已有 build 目录，参数变了必须重配）"
+  meson setup --reconfigure "$ROOT/build" "$SRC" "${MESON_OPTS[@]}" >&2
+else
   say "== meson setup"
-  meson setup "$ROOT/build" "$SRC" \
-    --buildtype=release -Db_lto=false -Dwerror=false \
-    -Dxvfb=true -Dxorg=false -Dxnest=false -Dxephyr=false -Dxfbdev=false \
-    -Dxwin=false -Dxquartz=false \
-    -Dglamor=true -Dglx=true -Dgbm=true -Ddri3=true -Ddri2=true -Dint10=false >&2
+  meson setup "$ROOT/build" "$SRC" "${MESON_OPTS[@]}" >&2
+
+  # `-Dglx=true` 不等于"编出来带 GLX"：X server 的 meson 在缺 glvnd/mesa 开发包
+  # 时会把该特性降级成 no 而不报错（我们第一版就是这样，编出的 Xvfb 没有 GLX，
+  # 页面能串流、MC 一起就倒在 Could not init GLX）。这里把它变成硬门禁。
+  if ! (cd "$ROOT/build" && meson configure 2>/dev/null | grep -qiE '^ *glx +true'); then
+    say "== GLX 未启用（meson 把 -Dglx=true 降级了）：检查 libglx-dev / libgl1-mesa-dri / libopengl-dev"
+    exit 1
+  fi
 fi
 say "== ninja"
 ninja -C "$ROOT/build" >&2
