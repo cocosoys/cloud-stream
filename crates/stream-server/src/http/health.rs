@@ -470,8 +470,13 @@ fn build_at(
             json!({
                 "active": on,
                 "throttled": throttled,
-                "width": settings.width(),
-                "height": settings.height(),
+                // #125: the transmitted geometry, not the client's request.
+                // On a host smaller than the request (`min(request, native)`
+                // clamp) these differ, and a client that lays out its video box
+                // from the request maps the pointer into a space the frames do
+                // not have — the #68 offset, one layer up.
+                "width": settings.transmitted().0,
+                "height": settings.transmitted().1,
                 "fps": settings.fps(),
                 // The same string the panel advertises (`server_settings.encoder`):
                 // one encoder, one name. `codec` carries the detail.

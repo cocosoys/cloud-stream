@@ -307,6 +307,39 @@ pub async fn run() -> anyhow::Result<()> {
         None => log::info!("config: no config.toml found, using defaults + command line"),
     }
 
+    // Linux 显示服务器：先查环境，再决定"用外面那个 / 自己起一个 / 报不合格"。
+    //
+    // 放在 logger 之后、任何采集开始之前：判断要用 `xrandr` / `xdpyinfo` 的输出，
+    // 而这些结论必须能落进日志（"为什么这台机器上指针会偏"的答案就在这里）。
+    // Windows 上没有这一段：那边的显示模式是操作系统原生能力。
+    #[cfg(not(windows))]
+    {
+        use crate::platform::xvfb::StartupDisplay;
+        let want = (cfg.width.max(64), cfg.height.max(64));
+        match crate::platform::xvfb::ensure_session(want.0, want.1, cfg.fps.max(1)) {
+            StartupDisplay::Existing(cap) => {
+                log::info!("display: {}（合格，桌面按客户端尺寸真改）", cap.summary());
+                crate::dispatch::display::remember_original();
+            }
+            StartupDisplay::Started(session) => {
+                log::info!("display: 自起 {}", session.describe());
+                crate::dispatch::display::remember_original();
+            }
+            StartupDisplay::Unusable(cap, bin) => {
+                // 外面起的服务器不合格，但杀它会连带杀掉别人的桌面会话：只报，不换。
+                log::warn!("display: {}（不合格）", cap.summary());
+                log::warn!(
+                    "display: 带补丁的 Xvfb 已备好：{}；换用它的方式：停用当前 X server，\
+                     让 stream-server 以空 DISPLAY 启动，或把 CLOUD_STREAM_XVFB 指向它",
+                    bin.display()
+                );
+            }
+            StartupDisplay::None(reason) => {
+                log::warn!("display: 没有可用的 X server（{reason}）；采集会打不开，指针映射也无从谈起");
+            }
+        }
+    }
+
     // 输入锁定：启动即接管。
     //
     // 这里做三件事，且顺序重要：

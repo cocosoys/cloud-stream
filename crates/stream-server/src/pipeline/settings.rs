@@ -438,6 +438,50 @@ impl StreamSettings {
         )
     }
 
+    /// #125 — the size to *tell anyone* the stream is. Everything that reports
+    /// geometry to a client (`server_settings.manual_width/height`, the health
+    /// snapshot's `stream.width/height`) must use this, not `width()/height()`.
+    ///
+    /// Why it exists: `width()/height()` hold the client's *request*. On a host
+    /// that is smaller than the request (a 1710x794 browser on a 1280x720 Xvfb)
+    /// the capture loop clamps the encoder to the host and publishes that as
+    /// `output()` — but the announcement kept echoing the request. A page that
+    /// lays out its video box from the announcement therefore maps pointer
+    /// coordinates into 1710x794 while the frames it receives are 1280x720: every
+    /// click lands at `1280/1710 = 74.9 %` on X and `720/794 = 90.7 %` on Y, i.e.
+    /// a drift that grows with distance from the corner — the "pointer offset"
+    /// report. Same class as #68, one layer up: the mapping was right, the lie
+    /// was in the announcement.
+    pub fn transmitted(&self) -> (u32, u32) {
+        let (out_w, out_h) = self.output();
+        if out_w > 0 && out_h > 0 {
+            (out_w, out_h)
+        } else {
+            (self.width(), self.height())
+        }
+    }
+
+    /// #125 — make the live request equal the size the encoder was actually
+    /// opened at, after the `min(request, native)` clamp.
+    ///
+    /// The page sends `r,<W>x<H>` with the size of **its own video box** and then
+    /// maps every pointer coordinate into that box. When the box is bigger than
+    /// the host (a 1710x794 browser window on a 1280x720 Xvfb) the clamp makes
+    /// the encoder 1280x720 while the page keeps believing 1710x794: clicks land
+    /// at `1280/1710 = 74.9 %` on X and `720/794 = 90.7 %` on Y, drifting further
+    /// the farther you get from the corner. Adopting the clamped size here means
+    /// the next `server_settings` / health report — and the page's own echo —
+    /// agree with the frames on the wire.
+    ///
+    /// Deliberately does **not** raise `dirty`: the encoder is already open at
+    /// exactly this size, so a rebuild would be work for no change.
+    pub fn adopt_transmitted_resolution(&self, width: u32, height: u32) {
+        self.width
+            .store(width.clamp(RES_MIN, RES_MAX), Ordering::SeqCst);
+        self.height
+            .store(height.clamp(RES_MIN, RES_MAX), Ordering::SeqCst);
+    }
+
     /// Seconds per frame at the current fps; re-read by the worker each beat.
     ///
     /// Zero for an uncapped session — the caller must read that as "no beat

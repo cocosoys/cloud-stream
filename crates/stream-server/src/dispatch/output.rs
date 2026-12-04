@@ -443,8 +443,13 @@ pub fn server_settings(s: &crate::pipeline::StreamSettings) -> String {
                 // Kept as a read-only *report* of the live request, not as a
                 // framebuffer to adopt: the frontend shows it, and ignores it
                 // while `manual_resolution` is false.
-                "manual_width": { "value": s.width(), "locked": false },
-                "manual_height": { "value": s.height(), "locked": false },
+                // #125: report what the encoder is actually producing, not the
+                // client's request. These two diverged whenever the capture
+                // loop clamped to a smaller host, and the panel's `object-fit`
+                // box then had the wrong aspect (pointer mapped into a
+                // 1710x794 space over 1280x720 frames).
+                "manual_width": { "value": s.transmitted().0, "locked": false },
+                "manual_height": { "value": s.transmitted().1, "locked": false },
                 "enable_resize": { "value": true, "locked": false },
                 // #90: the Screen section's UI-scale dropdown. Without this key
                 // the panel drew an empty (but enabled) `<select>`: its option
