@@ -559,6 +559,7 @@ fn run_framebuffer(shared: Arc<Shared>, display: u32) -> bool {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
+        stats.iters += 1;
         let start = std::time::Instant::now();
         match fb.read(CAPTURE_POLL, &mut buf) {
             Ok(true) => {
@@ -581,6 +582,7 @@ fn run_framebuffer(shared: Arc<Shared>, display: u32) -> bool {
                     break;
                 }
                 shared.publish(w, h, std::mem::take(&mut buf));
+                let wait_start = std::time::Instant::now();
                 let mut mb = shared.lock();
                 while mb.frame.is_some()
                     && !shared.stop.load(Ordering::Relaxed)
@@ -593,8 +595,21 @@ fn run_framebuffer(shared: Arc<Shared>, display: u32) -> bool {
                     mb = guard;
                 }
                 buf = mb.spare.take().unwrap_or_default();
+                stats.pub_us += wait_start.elapsed().as_micros() as u64;
+                stats.pub_n += 1;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                // #130: 空转取证。`read()` 返回"没有变化"时可能有两种完全不同的
+                // 情形：真的在 eventfd 上睡满了 timeout（期望），或者被一次假
+                // 信号��醒、几乎立刻返回（会把这个线程烧成一个满核）。两者在
+                // 旧日志里都只表现为 `sfr` 之外的空白，所以分开计数。
+                let us = start.elapsed().as_micros() as u64;
+                stats.empty += 1;
+                stats.empty_us += us;
+                if us < 200 {
+                    stats.spin += 1;
+                }
+            }
             Err(err) => {
                 let mut mb = shared.lock();
                 if mb.error.is_none() {
@@ -615,6 +630,18 @@ struct WindowStats {
     frames: u64,
     tiles: u64,
     us: u64,
+    /// #130: 循环总拍数（成功帧 + 空转 + 出错）。空转占比是"这个线程为什么占
+    /// 了一个核"的唯一直接证据。
+    iters: u64,
+    /// #130: `read()` 返回"没有变化"的次数与它们花掉的时间。
+    empty: u64,
+    empty_us: u64,
+    /// #130: 其中"几乎立刻返回"（<200 µs）的次数 —— 假信号唤醒。
+    spin: u64,
+    /// #130: 发布之后等消费端把帧取走的阻塞时间（这一段是等待，不是计算，
+    /// 但如果它接近整窗，说明采集被编码拖住，fps 是被编码压下来的）。
+    pub_us: u64,
+    pub_n: u64,
     since: Option<std::time::Instant>,
 }
 
@@ -633,11 +660,19 @@ impl WindowStats {
     fn report(&mut self) {
         let secs = self.since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001);
         log::info!(
-            "selkies-fb 5.0s: frames={} sfr={:.1} tiles_avg={:.0} read={:.3}ms",
+            "selkies-fb 5.0s: frames={} sfr={:.1} tiles_avg={:.0} read={:.3}ms \
+             iters={} it_s={:.0}/s empty={} empty_us={:.2} spin={} pwait={:.2}ms/n{}",
             self.frames,
             self.frames as f64 / secs,
             if self.frames == 0 { 0.0 } else { self.tiles as f64 / self.frames as f64 },
-            self.us as f64 / self.frames.max(1) as f64 / 1000.0
+            self.us as f64 / self.frames.max(1) as f64 / 1000.0,
+            self.iters,
+            self.iters as f64 / secs,
+            self.empty,
+            self.empty_us as f64 / self.empty.max(1) as f64,
+            self.spin,
+            self.pub_us as f64 / self.pub_n.max(1) as f64 / 1000.0,
+            self.pub_n,
         );
         *self = WindowStats {
             since: Some(std::time::Instant::now()),

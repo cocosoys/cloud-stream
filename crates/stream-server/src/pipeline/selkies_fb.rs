@@ -193,25 +193,38 @@ impl Framebuffer {
         // 服务端只在 `armed` 时发 eventfd：绘制发生在两次等待之间时，位已经
         // 置上但信号丢了。所以每次先看位图，有脏就不等信号（否则会漏掉半屏
         // 内容，直到下一次有人碰屏幕）。
-        if !self.has_dirty() && !self.wait(timeout)? {
-            if self.retired() {
-                self.watch()?;
+        //
+        // #130: 一次绘制期间 X server 可能 signal 好几次，而位图里那些位已经
+        // 被上一轮拷走并清掉了 —— 于是"被唤醒 + 零个脏 tile"会成串出现。旧
+        // 实现每遇到一次就 `return Ok(false)`，采集循环因此以 800+ Hz 空转
+        // （实测 `it_s=825`、`empty_us=1.13ms`，一个整核烧在 poll + 加锁上，
+        // 约等于 11% 的整机）。这里改成用一个**总期限**把这些假唤醒吸收掉：
+        // 只有期限真的到了才算"这一拍没有新画面"。
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.has_dirty() {
+                if self.retired() {
+                    log::info!("selkies-fb: framebuffer retired (screen resized), watching again");
+                    self.watch()?;
+                    return Ok(false);
+                }
+                let tiles = self.copy(out)?;
+                if tiles > 0 {
+                    self.last_tiles = tiles;
+                    self.primed = true;
+                    return Ok(true);
+                }
+                // 位图被读了但一块也没拷出来（draw 中途）：下一个循环再等。
             }
-            self.last_tiles = 0;
-            return Ok(false);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || !self.wait(left)? {
+                if self.retired() {
+                    self.watch()?;
+                }
+                self.last_tiles = 0;
+                return Ok(false);
+            }
         }
-        if self.retired() {
-            log::info!("selkies-fb: framebuffer retired (screen resized), watching again");
-            self.watch()?;
-            return Ok(false);
-        }
-        let tiles = self.copy(out)?;
-        self.last_tiles = tiles;
-        if tiles == 0 {
-            return Ok(false);
-        }
-        self.primed = true;
-        Ok(true)
     }
 
     /// 等 eventfd 被 signal。超时返回 false。
