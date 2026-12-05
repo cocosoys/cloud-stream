@@ -368,6 +368,20 @@ impl EncoderApi for VpxEncoder {
         Ok(())
     }
 
+    /// #131: `VP8E_SET_STATIC_THRESHOLD`. The encoder reports a rejected
+    /// control instead of silently ignoring it, so the caller can fall back to
+    /// a plain encode on backends that do not implement it.
+    fn set_static_threshold(&mut self, v: u32) -> ResultType<()> {
+        let mut arg: c_uint = v;
+        let rc = unsafe {
+            vpx_codec_control_(&mut self.ctx, VP8E_SET_STATIC_THRESHOLD as _, &mut arg)
+        };
+        if rc != VPX_CODEC_OK {
+            hbb_common::anyhow::bail!("VP8E_SET_STATIC_THRESHOLD({v}) rejected: {rc:?}");
+        }
+        Ok(())
+    }
+
     fn yuvfmt(&self) -> crate::EncodeYuvFormat {
         self.yuvfmt.clone()
     }

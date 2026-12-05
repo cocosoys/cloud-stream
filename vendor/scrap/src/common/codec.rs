@@ -96,6 +96,21 @@ pub trait EncoderApi {
         Err(hbb_common::anyhow::anyhow!("this encoder has no active map"))
     }
 
+    /// #131: let rate-control mark 16x16 blocks that barely differ from the
+    /// reference as skips.
+    ///
+    /// `set_active_map` is rejected on VP9 (`active map unsupported`), so a
+    /// still frame falls back to a full residual search. `VP8E_SET_STATIC_THRESHOLD`
+    /// is the rate-control's own knob and VP9 honours it; raising it for one
+    /// frame turns an unchanged picture into an all-skip frame -- residual
+    /// identically zero, which is the precondition for re-sending the previous
+    /// payload without stacking a residual (see the R2 note in `pipeline/mod.rs`).
+    fn set_static_threshold(&mut self, _v: u32) -> ResultType<()> {
+        Err(hbb_common::anyhow::anyhow!(
+            "this encoder has no static threshold"
+        ))
+    }
+
     fn bitrate(&self) -> u32;
 
     fn support_changing_quality(&self) -> bool;

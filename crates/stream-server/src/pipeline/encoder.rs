@@ -263,40 +263,59 @@ impl VideoEncoder {
     /// count, not the pixel count.
     ///
     /// Falls back to a plain encode when the control is unsupported.
+    /// #131: 静止帧一次性把 static threshold 拉到这个值 —— 大到让 rate-control
+    /// 把整幅"没变"的画面全部判成 skip（SAD 阈值，单位是 16x16 块的残差和）。
+    const STILL_STATIC_THRESHOLD: u32 = 10_000;
+
     pub fn encode_still(
         &mut self,
         input: EncodeInput,
         pts_ms: i64,
     ) -> anyhow::Result<(Option<VideoFrame>, bool)> {
-        let skipped = match self.active_map {
-            Some(false) => false,
-            _ => match self.encoder.set_active_map(false) {
+        // #131: 先试 active map（每块显式标 inactive）。VP9 会拒；拒了以后不要
+        // 再每帧重试 —— `active_map=Some(false)` 就是"这条路不通"的记忆。
+        if self.active_map != Some(false) {
+            match self.encoder.set_active_map(false) {
                 Ok(()) => {
                     self.active_map = Some(true);
-                    true
+                    // `?` must not short-circuit the restore: an encode error would
+                    // leave every later block marked inactive, i.e. a frozen picture.
+                    let result = self.encode(input, pts_ms);
+                    if let Err(e) = self.encoder.set_active_map(true) {
+                        log::warn!("active map restore failed: {e:#}");
+                        self.active_map = Some(false);
+                        return Err(e.into());
+                    }
+                    return Ok((result?, true));
                 }
                 Err(e) => {
                     self.active_map = Some(false);
-                    log::warn!(
-                        "active map unsupported ({e:#}): still frames fall back to a full encode"
+                    log::info!(
+                        "active map unsupported ({e:#}); still frames use the static threshold"
                     );
-                    false
                 }
-            },
-        };
-        // `?` must not short-circuit the restore: an encode error would leave
-        // every later block marked inactive, i.e. a frozen picture.
-        let result = self.encode(input, pts_ms);
-        if skipped {
-            // A still frame is an exception, not the new normal: the next new
-            // frame must carry its full residual.
-            if let Err(e) = self.encoder.set_active_map(true) {
-                log::warn!("active map restore failed: {e:#}");
-                self.active_map = Some(false);
-                return Err(e.into());
             }
         }
-        Ok((result?, skipped))
+        // #131: 第二条路 —— 把 static threshold 拉满一拍，rate-control 于是把
+        // "和参考帧几乎一样"的块全部判成 skip，输出里没有任何残差：这一帧可以
+        // 原样重发（`still_reuse`），重复帧的编码成本从此趋近于 0。
+        // 阈值只在这一拍 encode 期间生效，事后必须还原；`?` 不能跳过还原。
+        match self.encoder.set_static_threshold(Self::STILL_STATIC_THRESHOLD) {
+            Ok(()) => {
+                let result = self.encode(input, pts_ms);
+                if let Err(e) = self.encoder.set_static_threshold(0) {
+                    log::warn!("static threshold restore failed: {e:#}");
+                    return Err(e.into());
+                }
+                Ok((result?, true))
+            }
+            Err(e) => {
+                log::warn!(
+                    "static threshold unsupported ({e:#}): still frames fall back to a full encode"
+                );
+                Ok((self.encode(input, pts_ms)?, false))
+            }
+        }
     }
 
     /// Internal encoder bitrate in kbps, for the stream_info / stats panel.
