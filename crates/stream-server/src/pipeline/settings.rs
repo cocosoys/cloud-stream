@@ -563,11 +563,11 @@ mod tests {
     #[test]
     fn seeds_config_defaults_and_stays_clean() {
         let s = StreamSettings::from_config(&cfg());
-        assert_eq!(s.fps(), 30);
+        assert_eq!(s.fps(), 60);
         assert_eq!(s.width(), 1920);
         assert_eq!(s.height(), 1080);
         assert!(!s.dirty());
-        assert_eq!(s.spf(), Duration::from_secs_f64(1.0 / 30.0));
+        assert_eq!(s.spf(), Duration::from_secs_f64(1.0 / 60.0));
     }
 
     /// #112：编码器的选择必须活过"断开重连"。

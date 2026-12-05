@@ -501,7 +501,11 @@ impl Default for Config {
             default_mode: "websockets".to_owned(),
             width: 1920,
             height: 1080,
-            fps: 30,
+            // 交付口径是 60 fps：这一拍同时决定出帧节奏、重复帧的补偿节奏和
+            // `bitrate_for()` 的预算（30 fps 是预算的基准，60 fps 翻倍）。默认
+            // 停在 30 时页面上的 fps 表就永远读 30，被当成"渲染上限只有 30"，
+            // 所以默认值跟 README 里那张参数表对齐。
+            fps: 60,
             bitrate_kbps: 2500,
             tls_cert: None,
             tls_key: None,

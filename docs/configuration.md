@@ -61,7 +61,7 @@
 | `mode` | `websockets` | `--mode` | 新页面默认传输：`websockets` / `webrtc` |
 | `dist` | `selkies-web` | `--dist` | 前端产物目录（相对路径相对于工作目录） |
 | `width` / `height` | `1920` / `1080` | `--width` / `--height` | 采集与编码的输出尺寸 |
-| `fps` | `30` | `--fps` | 目标帧率 |
+| `fps` | `60` | `--fps` | 目标帧率 |
 | `bitrate` | `2500` | `--bitrate` | 目标码率，kbps |
 | `repeat_every` | `2` | `--repeat-every` | 静止画面每 N 拍重发一帧 |
 | `keyframe_secs` | `10` | `--keyframe-secs` | 周期关键帧间隔（钳在 1–120） |
