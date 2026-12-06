@@ -206,13 +206,100 @@ def click(w, x, y):
     time.sleep(0.3)
 
 
+
+def px(path, x, y):
+    """取单像素 RGB（用于判"现在在哪个界面"）。"""
+    out = sh(f"convert {path} -crop 1x1+{x}+{y} +repage txt:-").stdout
+    for line in out.splitlines():
+        if "srgb(" in line:
+            v = line.split("srgb(")[1].split(")")[0].split(",")
+            return tuple(int(float(i)) for i in v[:3])
+    return (0, 0, 0)
+
+
+def grey_button(path, x, y):
+    r, g, b = px(path, x, y)
+    # 72 起：MC 的禁用按钮（如没选世界时的 Play Selected World）比可用按钮暗一档
+    return abs(r - g) < 14 and abs(g - b) < 14 and 72 < r < 195
+
+
+def crop_sig(path, x, y, w, h):
+    return sh(f"convert {path} -crop {w}x{h}+{x}+{y} +repage -format '%[fx:mean]' info:").stdout.strip()
+
+
+def click_until(w, x, y, probe, tries=5, wait=2.2, label=""):
+    """点一步、截图、用探针确认界面真的翻了，没翻再点。
+
+    本环境点空的概率不低（move 与 press 的时序、MC 侧指针状态都影响），
+    盲点一串菜单时任何一步点空，后面全部错位——所以每步都要闭合。
+    """
+    for i in range(tries):
+        click(w, x, y)
+        time.sleep(wait)
+        shot("/tmp/_probe.png")
+        try:
+            if probe("/tmp/_probe.png"):
+                log(f"[ui] {label} ok (try {i + 1})")
+                return True
+        except Exception:
+            pass
+    log(f"[ui] {label} FAILED after {tries}")
+    return False
+
+
+def on_title(p):
+    return grey_button(p, 640, 295) and grey_button(p, 640, 343)
+
+
+def on_select(p):
+    # 选档界面：原来放 Singleplayer 按钮的位置变成暗色列表，
+    # 右下 Create New World 仍是亮按钮（禁用的 Play 按钮太暗，不能当判据）
+    return (not grey_button(p, 640, 295)) and grey_button(p, 800, 635)
+
+
+def on_create(p):
+    r, g, b = px(p, 640, 140)
+    return r < 45 and g < 45 and b < 45
+
+
+def panel_open(p):
+    return grey_button(p, 640, 320)
+
+
+def panel_closed(p):
+    r, g, b = px(p, 640, 320)
+    return r < 60 and g < 60 and b < 60
+
+
+def create_world(w):
+    """主菜单 → 带作弊的新世界。每步都确认界面翻了再往下。"""
+    if not click_until(w, *C_SINGLEPLAYER, probe=on_select, label="singleplayer"):
+        return False
+    if not click_until(w, 800, 635, probe=on_create, label="create-screen"):
+        return False
+    if not click_until(w, 640, 392, probe=panel_open, label="more-options"):
+        return False
+    before = crop_sig("/tmp/_probe.png", 340, 305, 280, 30)
+    click(w, 480, 320)
+    time.sleep(1.5)
+    shot("/tmp/_probe.png")
+    if crop_sig("/tmp/_probe.png", 340, 305, 280, 30) == before:
+        click(w, 480, 320)   # 再点一次；两次同向会回到 OFF，所以最多补一次
+        time.sleep(1.5)
+    if not click_until(w, 640, 392, probe=panel_closed, label="done"):
+        return False
+    click(w, 480, 682)
+    time.sleep(2)
+    ok = wait_log("joined the game", 240)
+    log(f"[ui] world joined={ok}")
+    return ok
+
+
 def enter_world():
     """从主菜单进世界，并把姿态钉到"出生点坐标、yaw 0、pitch 0"。"""
     w = ws()
-    click(w, *C_SINGLEPLAYER)
-    time.sleep(3.0)
-    click(w, *C_WORLD_ROW)
-    time.sleep(2.0)
+    click_until(w, *C_SINGLEPLAYER, probe=on_select, label="singleplayer")
+    click_until(w, *C_WORLD_ROW, probe=lambda p: True, tries=1, wait=2.0, label="world-row")
     click(w, *C_PLAY)
     time.sleep(0.5)
     # 抓指针前摆到正中：warp 位移为 0，视角不被这一击带偏
