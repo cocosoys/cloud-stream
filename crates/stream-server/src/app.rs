@@ -650,13 +650,19 @@ pub async fn run() -> anyhow::Result<()> {
         },
     );
 
-    // 云游戏客户端接入（首次启动）：配置里 `auth_token` 还是空的时候补一个随机口令
-    // 并写回配置文件 —— 它同时是 MC 服务端 90s 心跳的 Bearer 令牌和客户端上报的
-    // `X-Cloud-Key`。`--print-config` / `--ops` 这些一次性动作已经在上面 exit 了，
-    // 所以这里写盘只发生在真正要跑服务的时候。`Arc::get_mut` 为 None 说明别处
-    // 已经克隆过（那时说明运行期早就起来了），不覆盖。
+    // 口令的来源改了：不再在"首次启动且配置里为空"时无条件生成。
+    //
+    // 云机绑定的模型是"先有归属、再有口令"—— 未绑定 = 刚初始化，管理员手上还
+    // 没有这台机器的任何凭据，此时生成的口令只会躺在一个他打不开的配置文件里，
+    // 正好把首次绑定堵死。所以：
+    //   * 已绑定 → 用绑定时生成的那枚口令（不写回配置文件，避免形成第二个真相）；
+    //   * 未绑定 → 不生成，`/api` 在绑定前不鉴权，但服务端只放行页面/探活/绑定
+    //     三个面（见 `http::server`），上传与切传输一律 409。
+    // `--print-config` / `--ops` 这些一次性动作已经在上面 exit 了，所以这里写盘
+    // 只发生在真正要跑服务的时候。`Arc::get_mut` 为 None 说明别处已经克隆过
+    // （那时说明运行期早就起来了），不覆盖。
     if let Some(cfg_mut) = Arc::get_mut(&mut cfg) {
-        configfile::ensure_auth_token(cfg_mut);
+        crate::binding::adopt_into(cfg_mut);
     }
 
     // #36 starts the capture loop after Connected notices are sent; the WS

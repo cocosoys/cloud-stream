@@ -543,7 +543,7 @@ pub fn ensure_auth_token(cfg: &mut Config) {
 ///
 /// 随机源走 `hbb_common` 重导出的 `rand`：本项目没有把 `rand` 列为直接依赖，
 /// 而 hbb_common 的指纹/口令模块本来就在用它，重导出避免多一份版本。
-fn generate_token() -> String {
+pub(crate) fn generate_token() -> String {
     use hbb_common::rand::Rng;
     const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut rng = hbb_common::rand::thread_rng();

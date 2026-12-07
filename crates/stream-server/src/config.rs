@@ -609,6 +609,14 @@ impl Config {
     /// 单条特例（默认租户的主机级身份），所以老部署只写 `--auth-token` 时行为
     /// 不变。两者都没配时返回 `None` —— 不鉴权，和以前一致。
     pub fn token_gate(&self) -> Option<crate::security::TokenGate> {
+        crate::security::TokenGate::from_grants(self.token_grants())
+    }
+
+    /// 配置这一层的令牌表，单独暴露给 [`crate::binding::gate`]。
+    ///
+    /// 绑定生成的口令不在这张表里 —— 它在运行期变（绑上才有），而 `Config` 是
+    /// 启动时定下来的。两处合并发生在每个请求现算的那一步。
+    pub fn token_grants(&self) -> Vec<(String, crate::security::token::Grant)> {
         let mut grants: Vec<(String, crate::security::token::Grant)> = Vec::new();
         if let Some(token) = self.auth_token.as_deref() {
             grants.push((
@@ -617,7 +625,7 @@ impl Config {
             ));
         }
         grants.extend(self.auth_grants.iter().map(|spec| spec.to_grant()));
-        crate::security::TokenGate::from_grants(grants)
+        grants
     }
 
     /// Parse `argv` after the program name. Unknown flags keep the default and

@@ -31,6 +31,8 @@
 //! * `POST /api/v1/control/session/kick` —— 踢掉当前会话，客户端会自己重连。
 //! * `POST /api/v1/control/quality/<tier>` —— 切换被控机的画质档位
 //!   （`high` / `balanced` / `turbo`），改的是客户端 `options.txt`，需要重启才生效。
+//! * `POST /api/v1/control/binding/<action>` —— 这台云机归哪个游戏服
+//!   （`status` / `request` / `bind` / `unbind`）；绑定成功时才生成访问口令。
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -836,6 +838,9 @@ where
         // 尤其是 `password_set` —— 一个锁着又没配口令的部署，面板必须当场说清
         // "这里只能用 --unlock 或 Ctrl+Alt+Del"，而不是等运维猜。
         object.insert("kiosk".to_owned(), json!(crate::kiosk::status()));
+        // 绑定：谁在管这台机器。未绑定时也给出完整结构（`state: "unbound"`），
+        // 页面据此决定"显示绑定入口"还是"显示已绑定 + 解绑"。
+        object.insert("binding".to_owned(), crate::binding::snapshot().public());
         // 任务栏：跨设备排查时唯一能区分"代码没生效"和"生效了但画面还有别的
         // 条"的一组数。`mode/enabled` 来自配置，其余来自 `platform::taskbar`
         // 的现场状态；`never` 的部署也会给出这几个键，只是永远 `hidden=0`。
@@ -1082,6 +1087,12 @@ where
     if action.starts_with("quality/") {
         return handle_quality(stream, action, cfg, game).await;
     }
+    // 绑定：这台云机归哪个游戏服。绑定成功的那一刻生成访问口令并发给游戏服，
+    // 所以这三个端点必须在"还没有口令"的未绑定状态下也能用 —— 它们就是那把钥匙
+    // 的入口。已绑定时请求要过 `binding::gate`，与其它控制端点是同一道门。
+    if action.starts_with("binding/") {
+        return handle_binding(stream, action, body, cfg).await;
+    }
     // 游戏托管：三个动作。
     //
     // 没启用时统一 404（而不是 200 + `state=stopped`）：一个不做游戏托管的部署
@@ -1320,7 +1331,8 @@ where
                 "action": other,
                 "known": ["capture/restart", "session/kick", "session/kick/<id>", "session/take/<id>",
                           "game/start", "game/stop", "game/restart",
-                          "quality/high", "quality/balanced", "quality/turbo"],
+                          "quality/high", "quality/balanced", "quality/turbo",
+                          "binding/status", "binding/request", "binding/bind", "binding/unbind"],
             }))
             .await
         }
@@ -1434,6 +1446,129 @@ where
         "game": game_status,
     }))
     .await
+}
+
+/// `POST /api/v1/control/binding/<action>` —— 这台云机归哪个游戏服。
+///
+/// 四个动作，语义各不相同：
+/// - `binding/status`：只读。未绑定时也回完整结构，页面据此决定显示什么。
+/// - `binding/request`：**游戏服侧**发起（ERP 里填了云机地址后 POST 过来）。
+/// - `binding/bind`：**云机本地**主动发起（运维在页面上填服务器地址）。
+///   这两个动作落点是同一个 `binding::bind`：谁发起都只是"把归属写下来 + 生成
+///   口令 + 同步给服务器"，区别只在语义和日志里。分开命名是为了让审计能看出
+///   这一次是谁的主意。
+/// - `binding/unbind`：清除归属，并通知原服务器。
+///
+/// 回包里**永远不带口令**：口令只走云机 → 游戏服那条回调，浏览器没有理由
+/// 拿到它。
+async fn handle_binding<S>(
+    stream: &mut S,
+    action: &str,
+    body: &[u8],
+    cfg: &Config,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match action {
+        "binding/status" => {
+            json_reply(
+                stream,
+                200,
+                "OK",
+                json!({ "ok": true, "binding": crate::binding::snapshot().public() }),
+            )
+            .await
+        }
+        "binding/request" | "binding/bind" => {
+            let parsed: Option<Value> = serde_json::from_slice(body).ok();
+            let server = parsed
+                .as_ref()
+                .and_then(|v| v.get("server"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if server.is_empty() {
+                return json_reply(
+                    stream,
+                    400,
+                    "Bad Request",
+                    json!({
+                        "ok": false,
+                        "action": action,
+                        "error": "missing \"server\" in the JSON body（形如 http://host:port）",
+                        "binding": crate::binding::snapshot().public(),
+                    }),
+                )
+                .await;
+            }
+            let name = parsed
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(|s| s.as_str());
+            match crate::binding::bind(cfg, server, name) {
+                Ok(binding) => json_reply(
+                    stream,
+                    200,
+                    "OK",
+                    json!({
+                        "ok": true,
+                        "action": action,
+                        "binding": binding.public(),
+                        // 口令在后台线程里同步；这里只说明"已经绑定并生成了"，
+                        // 同步的结果看 `binding.sync_error`。
+                        "token_issued": true,
+                    }),
+                )
+                .await,
+                Err(err) => {
+                    let status = err.code();
+                    json_reply(
+                        stream,
+                        status,
+                        err.text(),
+                        json!({
+                            "ok": false,
+                            "action": action,
+                            "error": err.message(),
+                            "binding": crate::binding::snapshot().public(),
+                        }),
+                    )
+                    .await
+                }
+            }
+        }
+        "binding/unbind" => match crate::binding::unbind(cfg) {
+            Ok(binding) => json_reply(
+                stream,
+                200,
+                "OK",
+                json!({ "ok": true, "action": action, "binding": binding.public() }),
+            )
+            .await,
+            Err(err) => json_reply(
+                stream,
+                500,
+                "Internal Server Error",
+                json!({ "ok": false, "action": action, "error": err }),
+            )
+            .await,
+        },
+        other => {
+            json_reply(
+                stream,
+                404,
+                "Not Found",
+                json!({
+                    "ok": false,
+                    "error": "unknown binding action",
+                    "action": other,
+                    "known": ["binding/status", "binding/request", "binding/bind", "binding/unbind"],
+                }),
+            )
+            .await
+        }
+    }
 }
 
 async fn json_reply<S>(

@@ -39,6 +39,7 @@
 //! 这条规则写在 `docs/architecture.md`，改动模块归属时先改文档再改代码。
 
 pub mod app;
+pub mod binding;
 pub mod boot;
 pub mod config;
 pub mod configedit;

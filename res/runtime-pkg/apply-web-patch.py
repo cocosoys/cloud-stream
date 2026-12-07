@@ -28,7 +28,7 @@ DST = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / "selkies-web-patched.zi
 
 # 顺序即注入顺序：keepalive 必须在最前（它要尽可能早地接管重连），其余谁先谁后
 # 只影响 DOM 里的位置，不影响行为。
-SCRIPTS = ["web-keepalive.js", "web-quality.js"]
+SCRIPTS = ["web-keepalive.js", "web-binding.js", "web-quality.js"]
 
 
 def norm(name: str) -> str:

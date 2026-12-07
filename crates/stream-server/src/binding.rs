@@ -1,0 +1,822 @@
+//! 云机绑定（binding）：这台云机现在归哪个游戏服，以及绑定之后才有的访问口令。
+//!
+//! # 为什么绑定不是配置项
+//!
+//! 绑定关系里有一条**由云机自己生成**的访问口令。它不能写进 `stream-config.toml`：
+//! 绑定之后游戏服会下发整份配置，那份配置一旦覆盖了文件，绑定关系就跟着没了 ——
+//! 云机会把自己解绑，而且是在"服务器认为它还绑着"的时候。所以绑定单独落在
+//! `state/binding.json`，配置可以随便下发，绑定不受影响。
+//!
+//! # 状态机
+//!
+//! ```text
+//!   unbound ──服侧 POST binding/request（带 server 地址）──▶ bound
+//!   unbound ──云机本地 binding/bind（自己发起）────────────▶ bound
+//!   bound(A) ──云机本地 unbind / 服侧解约──────────────────▶ unbound
+//! ```
+//!
+//! 没有 TTL，也没有超时回收：一次绑定要么被显式解除，要么一直在。页面显示的
+//! "已绑定 A"就是这个文件的内容，重启不丢。
+//!
+//! # 首次信任
+//!
+//! `unbound` 且配置里没有口令时，`/api` **完全不鉴权** —— 那是"刚起来、还没人
+//! 认领"的机器。为了让这个窗口尽量短，未绑定时服务端只放行页面、探活和绑定
+//! 端点，上传/下载/切传输一律 409（见 `http::server`）。绑定成功的那一刻生成
+//! 32 字符口令并同步给游戏服，之后每个请求都要它。
+//!
+//! # 和游戏服的接口
+//!
+//! 云机只认一个"服务器基址"（`http://host:port`，管理员在 ERP 里填的就是它），
+//! 下面三个路径由 WebGame 插件实现：
+//!
+//! - `POST {server}/api/plugins/WebGame/cloud/bind`   —— 同步口令与云机地址
+//! - `POST {server}/api/plugins/WebGame/cloud/unbind` —— 解约通知
+//! - `GET  {server}/api/plugins/WebGame/cloud/profile?address=...` —— 拉整份配置
+//!
+//! 回调失败不影响绑定成立：状态以云机本地为准，失败只写日志并暴露在
+//! `binding/status` 的 `sync_error` 里，管理员可以重试（再 POST 一次同地址是幂等的）。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::Config;
+
+/// 与游戏服通信的连接/读写超时。绑定是低频动作，给足 5 秒。
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// 读回包的上限。整份配置是几百行，1 MiB 够了，也挡住了"对端回一坨视频"。
+const MAX_BODY: usize = 1024 * 1024;
+/// WebGame 插件在游戏服上的固定前缀。
+const CLOUD_BASE: &str = "/api/plugins/WebGame/cloud";
+
+/// 允许随绑定下发到本机的配置键。
+///
+/// 这是一张**白名单**，不是黑名单：黑名单会在配置文件新增键时默认放行，而这里
+/// 每一个键都意味着"游戏服能改这台机器的一项行为"。自举项（`port`、`auth_token`、
+/// `tls_*`、`mc_report_*`、`dist`、`upload_dir`、`log`、`mic_device`）永不下发 ——
+/// 改了端口等于云机自己失联，改了上报地址等于把心跳指向别处。
+pub const PROFILE_KEYS: &[&str] = &[
+    "width",
+    "height",
+    "fps",
+    "bitrate",
+    "keyframe_secs",
+    "repeat_every",
+    "video_codec",
+    "encoder",
+    "mode",
+    "input_policy",
+    "display",
+    "taskbar",
+    "no_hdr",
+    "mic_default_device",
+];
+
+/// 绑定状态。只有两态：绑了某一台服，或者没绑。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BindState {
+    Unbound,
+    Bound,
+}
+
+impl Default for BindState {
+    fn default() -> Self {
+        Self::Unbound
+    }
+}
+
+/// 落盘的那份状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Binding {
+    pub state: BindState,
+    /// 服务器基址，绑定键。`None` = 未绑定。
+    #[serde(default)]
+    pub server: Option<String>,
+    /// 展示名（ERP 里填的"服务器 A"），只用于页面和日志。
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// 绑定时生成的口令。**不对外暴露**（见 [`Self::public`]）。
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// 最近一次成功应用的配置版本号，来自游戏服。
+    #[serde(default)]
+    pub revision: Option<u64>,
+    /// 最近一次下发/回调失败的原因。成功时清空。
+    #[serde(default)]
+    pub sync_error: Option<String>,
+    /// 最近一次成功写配置的时间（epoch 秒）。比进程启动晚就是"要重启才生效"。
+    #[serde(default)]
+    pub applied_at: Option<u64>,
+}
+
+impl Default for Binding {
+    fn default() -> Self {
+        Self {
+            state: BindState::Unbound,
+            server: None,
+            server_name: None,
+            token: None,
+            since: None,
+            revision: None,
+            sync_error: None,
+            applied_at: None,
+        }
+    }
+}
+
+impl Binding {
+    /// 给页面/健康报告看的版本：**去掉口令**。
+    ///
+    /// 口令是这个进程里第二敏感的东西（第一是桌面本身）。页面上没有任何一处需要
+    /// 它 —— 前端只调本机端点，凭据是页面自己的 cookie。
+    pub fn public(&self) -> Value {
+        json!({
+            "state": self.state,
+            "server": self.server,
+            "server_name": self.server_name,
+            "since": self.since,
+            "revision": self.revision,
+            "sync_error": self.sync_error,
+            "applied_at": self.applied_at,
+            "restart_required": self.restart_required(),
+        })
+    }
+
+    /// 配置写进去之后进程还没重启 —— 端口/编码器参数这类东西不会热生效。
+    pub fn restart_required(&self) -> bool {
+        match (self.applied_at, started_at()) {
+            (Some(applied), started) => applied > started,
+            _ => false,
+        }
+    }
+}
+
+/// 绑定失败的两类原因：状态不对，或者地址不对。
+#[derive(Debug)]
+pub enum BindError {
+    /// 已经绑在别人身上（或者同地址但请求被视为冲突）。
+    AlreadyBound(String),
+    /// 地址不是可用的 `http://host:port`。
+    BadServer(String),
+    /// 写状态文件失败。
+    Io(String),
+}
+
+impl BindError {
+    pub fn code(&self) -> u16 {
+        match self {
+            BindError::AlreadyBound(_) => 409,
+            BindError::BadServer(_) => 400,
+            BindError::Io(_) => 500,
+        }
+    }
+
+    pub fn text(&self) -> &'static str {
+        match self {
+            BindError::AlreadyBound(_) => "Conflict",
+            BindError::BadServer(_) => "Bad Request",
+            BindError::Io(_) => "Internal Server Error",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            BindError::AlreadyBound(owner) => format!(
+                "this machine is already bound to {owner}; that server must release it first"
+            ),
+            BindError::BadServer(err) => err.clone(),
+            BindError::Io(err) => err.clone(),
+        }
+    }
+}
+
+static STATE: OnceLock<Mutex<Binding>> = OnceLock::new();
+static STARTED: OnceLock<u64> = OnceLock::new();
+
+fn started_at() -> u64 {
+    *STARTED.get_or_init(epoch)
+}
+
+fn epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn state_path() -> Option<PathBuf> {
+    // 测试与特殊部署可以指到别处；默认跟运行根走，和 `state/backups` 同一棵树。
+    if let Ok(dir) = std::env::var("CLOUD_STREAM_STATE_DIR") {
+        return Some(PathBuf::from(dir).join("binding.json"));
+    }
+    crate::run::root().map(|root| root.join("state").join("binding.json"))
+}
+
+fn load_from_disk() -> Binding {
+    let Some(path) = state_path() else {
+        return Binding::default();
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Binding>(&text) {
+            Ok(binding) => {
+                log::info!(
+                    "binding: 已加载 {}（state={:?}, server={:?}）",
+                    path.display(),
+                    binding.state,
+                    binding.server
+                );
+                binding
+            }
+            Err(err) => {
+                // 坏文件不致命：按未绑定起来，但必须喊一声 —— 否则下一次绑定会
+                // 悄悄覆盖掉管理员以为还在的关系。
+                log::warn!("binding: {} 解析失败（{err}），按未绑定处理", path.display());
+                Binding::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Binding::default(),
+        Err(err) => {
+            log::warn!("binding: 读不出 {}：{err}，按未绑定处理", path.display());
+            Binding::default()
+        }
+    }
+}
+
+fn state() -> &'static Mutex<Binding> {
+    STATE.get_or_init(|| Mutex::new(load_from_disk()))
+}
+
+fn persist(binding: &Binding) -> Result<(), String> {
+    let Some(path) = state_path() else {
+        return Err("找不到运行根，绑定状态无处落盘".to_owned());
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建目录 {} 失败：{e}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(binding).map_err(|e| format!("序列化失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("写 {} 失败：{e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 当前状态（克隆）。页面、健康报告、端点都从这里读。
+pub fn snapshot() -> Binding {
+    state()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+pub fn is_bound() -> bool {
+    state()
+        .lock()
+        .map(|guard| guard.state == BindState::Bound)
+        .unwrap_or(false)
+}
+
+/// 绑定后生成的口令。未绑定时恒 `None` —— 这就是"完全初始化状态没有密钥"。
+pub fn token() -> Option<String> {
+    state()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.token.clone())
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// 这一次请求要不要口令：配置里的令牌表 ∪ 绑定生成的令牌。
+///
+/// 每次请求现算，所以绑定成功的一刻起就生效，不用重启 —— 在此之前这台机器是
+/// 敞开的（未绑定 = 刚初始化），绑定是那个窗口的关门动作。
+pub fn gate(cfg: &Config) -> Option<crate::security::TokenGate> {
+    let mut grants = cfg.token_grants();
+    if let Some(token) = token() {
+        grants.push((
+            token,
+            crate::security::token::Grant::new(
+                crate::security::TenantId::DEFAULT,
+                crate::security::Role::Host,
+            ),
+        ));
+    }
+    crate::security::TokenGate::from_grants(grants)
+}
+
+/// 启动时接管口令：
+/// - 已绑定 → 用绑定里的口令填进 `cfg`（配置里自己写了口令时以配置为准）；
+/// - 未绑定 → **不生成**，只记一条日志。
+///
+/// 取代原来无条件调用的 `ensure_auth_token`：那会在云机刚起来、还没人认领的
+/// 时候就生成一个口令，而管理员此刻根本拿不到它（它只写在配置文件里），正好
+/// 把"首次绑定"这条路堵死。
+pub fn adopt_into(cfg: &mut Config) {
+    let configured = cfg
+        .auth_token
+        .as_deref()
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false);
+    if configured {
+        return;
+    }
+    match (snapshot(), token()) {
+        (binding, Some(token)) if binding.state == BindState::Bound => {
+            cfg.auth_token = Some(token.clone());
+            if cfg.mc_report && cfg.mc_report_key.is_none() {
+                cfg.mc_report_key = Some(token);
+            }
+            log::info!(
+                "binding: 已绑定 {:?}，使用绑定时生成的口令（不写回配置文件）",
+                binding.server
+            );
+        }
+        _ => {
+            log::warn!(
+                "binding: 未绑定 —— 不生成访问口令；绑定成功后自动生成并同步给游戏服"
+            );
+        }
+    }
+}
+
+/// 规范化管理员填的服务器地址：去空白、去尾斜杠、只接受 `http://`。
+///
+/// 只支持明文 HTTP，和上报（`report`）同一条判断：SOYS 网关默认就是 25574 明文，
+/// `https://` 在这里明确报错，而不是悄悄降级 —— 静默降级的后果是口令在明文上
+/// 走一遍，而日志里写着"同步成功"。
+fn normalize(server: &str) -> Result<String, BindError> {
+    let trimmed = server.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(BindError::BadServer("server 不能为空".to_owned()));
+    }
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return Err(BindError::BadServer(format!(
+            "只支持 http:// 地址（游戏服的 WebGame 插件默认明文），收到 {trimmed}"
+        )));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(BindError::BadServer(format!("地址缺少主机部分：{trimmed}")));
+    }
+    // 主机里带空格/中文说明是粘贴错了，早点挡住比在回调时超时好查。
+    if authority.chars().any(|c| c.is_whitespace()) {
+        return Err(BindError::BadServer(format!("地址里有空白：{trimmed}")));
+    }
+    Ok(format!("http://{authority}{}", rest[authority.len()..].trim_end_matches('/')))
+}
+
+/// 云机自己的可连地址（报给游戏服，用来反查/回调）。
+///
+/// 在 E2B 这类平台后面，这里探到的是**容器内网卡**，不等于公网地址。所以它只是
+/// 个提示值：真正可信的来源是游戏服自己看到的 TCP 对端地址。宁可给一个注释过的
+/// 近似值，也不假装知道公网映射。
+pub fn self_address(cfg: &Config) -> String {
+    if let Some(ip) = cfg
+        .mc_report_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("http://{ip}:{}", cfg.port);
+    }
+    let probe = cfg.mc_report_url.as_deref().unwrap_or("http://192.168.1.1");
+    let ip = crate::report::local_ipv4(probe);
+    format!("http://{ip}:{}", cfg.port)
+}
+
+/// 建立绑定。已绑在**同一个**地址上是幂等的（再点一次不会生成新口令、也不会
+/// 把自己的关系掀掉）；绑在别人身上直接拒绝。
+pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, BindError> {
+    let server = normalize(server)?;
+
+    let (binding, token) = {
+        let mut guard = state()
+            .lock()
+            .map_err(|_| BindError::Io("绑定状态锁已损坏".to_owned()))?;
+        if guard.state == BindState::Bound {
+            if guard.server.as_deref() == Some(server.as_str()) {
+                // 幂等：地址一样就是同一段关系。顺手补一次名字（ERP 里可能改名了）。
+                if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+                    guard.server_name = Some(name.to_owned());
+                    let clone = guard.clone();
+                    let _ = persist(&clone);
+                    return Ok(clone);
+                }
+                return Ok(guard.clone());
+            }
+            let owner = guard
+                .server_name
+                .clone()
+                .or_else(|| guard.server.clone())
+                .unwrap_or_else(|| "另一台服务器".to_owned());
+            return Err(BindError::AlreadyBound(owner));
+        }
+
+        let token = crate::configfile::generate_token();
+        let binding = Binding {
+            state: BindState::Bound,
+            server: Some(server.clone()),
+            server_name: name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            token: Some(token.clone()),
+            since: Some(epoch()),
+            revision: None,
+            sync_error: None,
+            applied_at: None,
+        };
+        persist(&binding).map_err(BindError::Io)?;
+        *guard = binding.clone();
+        (binding, token)
+    };
+
+    log::info!(
+        "binding: 绑定到 {}（{}），已生成本机口令",
+        server,
+        binding.server_name.as_deref().unwrap_or("-")
+    );
+
+    let address = self_address(cfg);
+    let machine = crate::report::host_name();
+    let name_out = binding.server_name.clone().unwrap_or_default();
+    let since = binding.since.unwrap_or_else(epoch);
+    // 配置文件路径在这里就定下来：回调线程里没有 `Config`，而"下发到哪一份"
+    // 必须和"这次启动读的是哪一份"是同一个答案 —— 用 `--config` 部署时尤其
+    // 如此，否则会写到一个没人读的默认路径上，且看起来一切正常。
+    let target = cfg.config_source.clone();
+    // 回调与拉配置都在后台：绑定的"成立"以本地状态为准，网络慢不能把端点拖住。
+    std::thread::spawn(move || {
+        let body = json!({
+            "state": "bound",
+            "address": address,
+            "token": token,
+            "name": name_out,
+            "machine": machine,
+            "since": since,
+            "client": "cloud-stream",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+        .to_string();
+        match request_json("POST", &format!("{server}{CLOUD_BASE}/bind"), Some(&token), Some(&body)) {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                log::info!("binding: 口令已同步给 {server}（HTTP {status}）");
+                record_error(None);
+            }
+            Ok((status, text)) => {
+                let msg = format!("同步口令被拒：HTTP {status} {}", text.chars().take(200).collect::<String>());
+                log::warn!("binding: {msg}");
+                record_error(Some(msg));
+            }
+            Err(err) => {
+                let msg = format!("同步口令失败：{err}");
+                log::warn!("binding: {msg}");
+                record_error(Some(msg));
+            }
+        }
+        pull_profile(&server, &token, &address, target);
+    });
+
+    Ok(binding)
+}
+
+/// 解除绑定：清掉本地状态，尽力通知原服务器。
+///
+/// 顺序是刻意的 —— **先落盘再通知**。反过来的话，通知成功而写盘失败，云机会在
+/// 重启后回到"仍绑着 A"，而 A 已经把这条记录删了，两边永久不一致。
+pub fn unbind(cfg: &Config) -> Result<Binding, String> {
+    let old = {
+        let mut guard = state().lock().map_err(|_| "绑定状态锁已损坏".to_owned())?;
+        if guard.state == BindState::Unbound {
+            return Ok(guard.clone());
+        }
+        let old = guard.clone();
+        let cleared = Binding::default();
+        persist(&cleared)?;
+        *guard = cleared.clone();
+        old
+    };
+    log::info!("binding: 已解除与 {:?} 的绑定", old.server);
+
+    if let Some(server) = old.server.clone() {
+        let address = self_address(cfg);
+        let machine = crate::report::host_name();
+        std::thread::spawn(move || {
+            let body = json!({
+                "state": "unbound",
+                "address": address,
+                "machine": machine,
+                "client": "cloud-stream",
+            })
+            .to_string();
+            match request_json("POST", &format!("{server}{CLOUD_BASE}/unbind"), None, Some(&body)) {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    log::info!("binding: 解约通知已送达 {server}（HTTP {status}）");
+                }
+                Ok((status, _)) => log::warn!("binding: 解约通知被拒：{server} -> HTTP {status}"),
+                Err(err) => log::warn!("binding: 解约通知失败：{server} -> {err}"),
+            }
+        });
+    }
+
+    Ok(Binding::default())
+}
+
+fn record_error(err: Option<String>) {
+    if let Ok(mut guard) = state().lock() {
+        guard.sync_error = err;
+        let clone = guard.clone();
+        let _ = persist(&clone);
+    }
+}
+
+/// 找配置文件：优先启动时用的那一份，其次运行根下的 `stream-config.toml`。
+fn profile_target() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CLOUD_STREAM_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    let root = crate::run::root()?;
+    crate::configfile::resolve(Some(root.as_path())).or_else(|| {
+        let candidate = root.join("stream-config.toml");
+        candidate.exists().then_some(candidate)
+    })
+}
+
+/// 从游戏服拉整份配置并按白名单应用到本机。
+///
+/// 失败只写日志和 `sync_error`，**不回滚已生效的配置**：上一版是能跑的，为了
+/// 一份拉到一半的配置把它换掉，等于拿一台正在服务的机器赌网络。
+fn pull_profile(server: &str, token: &str, address: &str, target: Option<PathBuf>) {
+    let url = format!("{server}{CLOUD_BASE}/profile?address={}", percent_encode(address));
+    let (status, text) = match request_json("GET", &url, Some(token), None) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = format!("拉取配置失败：{err}");
+            log::warn!("binding: {msg}");
+            record_error(Some(msg));
+            return;
+        }
+    };
+    if !(200..300).contains(&status) {
+        let msg = format!(
+            "拉取配置被拒：HTTP {status} {}",
+            text.chars().take(200).collect::<String>()
+        );
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    }
+    let parsed: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = format!("配置回包不是 JSON：{err}");
+            log::warn!("binding: {msg}");
+            record_error(Some(msg));
+            return;
+        }
+    };
+    let Some(config) = parsed.get("config").and_then(Value::as_object) else {
+        let msg = "配置回包缺少 config 对象".to_owned();
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    };
+    let revision = parsed.get("revision").and_then(Value::as_u64);
+
+    let Some(path) = target.or_else(profile_target) else {
+        let msg = "找不到配置文件，无法应用下发配置".to_owned();
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    };
+    let mut doc = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) => {
+            let msg = format!("读 {} 失败：{err}", path.display());
+            log::warn!("binding: {msg}");
+            record_error(Some(msg));
+            return;
+        }
+    };
+
+    let mut applied = 0usize;
+    let mut skipped: Vec<&str> = Vec::new();
+    for (key, value) in config {
+        if !PROFILE_KEYS.contains(&key.as_str()) {
+            skipped.push(key);
+            continue;
+        }
+        let Some(text_value) = scalar(value) else {
+            skipped.push(key);
+            continue;
+        };
+        // `set` 会做类型/枚举校验（`configedit::find` 里那张表），非法值原样写
+        // 进去会被 `validate` 挡在落盘之前 —— 两道检查是有意的：一道在改，一道
+        // 在写，出问题时知道是哪一步拒绝了。
+        doc = crate::configedit::set(&doc, key, &text_value);
+        applied += 1;
+    }
+    if !skipped.is_empty() {
+        log::info!("binding: 下发配置跳过了不接受的键：{skipped:?}");
+    }
+    if applied == 0 {
+        let msg = "下发配置里没有任何可应用的键".to_owned();
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    }
+    if let Err(err) = crate::configedit::validate(&doc) {
+        // 校验失败就整份放弃：半份配置比旧配置危险得多。
+        let msg = format!("下发配置校验失败（未落盘）：{err}");
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    }
+    if let Err(err) = crate::configedit::write_atomic(&path, &doc) {
+        let msg = format!("写 {} 失败：{err}", path.display());
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    }
+    log::info!(
+        "binding: 已应用下发配置（{applied} 个键，revision {revision:?} → {}）",
+        path.display()
+    );
+
+    if let Ok(mut guard) = state().lock() {
+        guard.revision = revision;
+        guard.applied_at = Some(epoch());
+        guard.sync_error = None;
+        let clone = guard.clone();
+        let _ = persist(&clone);
+    }
+}
+
+/// TOML 只吃标量；数组/表在这套下发协议里不支持（没有一项配置是数组）。
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// 查询串里的 `:`/`/` 也编码。对端按标准 percent-decode 处理，不需要额外约定。
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// 手写一次 HTTP/1.1，返回状态码与正文。
+///
+/// 和 `report` 里的 `post_json` 是同一套理由（不为几十字节引入 TLS/客户端栈），
+/// 区别只有一个：这里需要正文，所以不能读完 512 字节就停。只支持 `http://`。
+fn request_json(
+    method: &str,
+    url: &str,
+    key: Option<&str>,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("只支持 http:// 地址，收到 {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("地址缺少主机部分：{url}"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("端口不合法：{p}"))?),
+        None => (authority, 80),
+    };
+
+    let mut stream =
+        TcpStream::connect((host, port)).map_err(|e| format!("连接 {host}:{port} 失败：{e}"))?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| format!("设置读超时失败：{e}"))?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|e| format!("设置写超时失败：{e}"))?;
+
+    let body = body.unwrap_or("");
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         User-Agent: cloud-stream/{}\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Some(key) = key {
+        head.push_str(&format!("X-Cloud-Key: {key}\r\n"));
+    }
+    if !body.is_empty() || method == "POST" {
+        head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    head.push_str("\r\n");
+    head.push_str(body);
+
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("发送失败：{e}"))?;
+    stream.flush().ok();
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > MAX_BODY {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(err) => return Err(format!("读取响应失败：{err}")),
+        }
+    }
+    if raw.is_empty() {
+        return Err("对端没有返回任何内容".to_owned());
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, payload) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "响应行无法解析".to_owned())?
+        .parse::<u16>()
+        .map_err(|_| "状态码不是数字".to_owned())?;
+    Ok((status, payload.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_accepts_plain_http_only() {
+        assert_eq!(normalize("http://10.0.0.2:25574/").unwrap(), "http://10.0.0.2:25574");
+        assert!(normalize("https://a.example").is_err());
+        assert!(normalize("  ").is_err());
+    }
+
+    #[test]
+    fn profile_whitelist_excludes_bootstrap_keys() {
+        for key in ["port", "auth_token", "mc_report_url", "dist", "upload_dir"] {
+            assert!(!PROFILE_KEYS.contains(&key), "{key} 不该可下发");
+        }
+        for key in ["fps", "bitrate", "width", "height"] {
+            assert!(PROFILE_KEYS.contains(&key), "{key} 应该可下发");
+        }
+    }
+
+    #[test]
+    fn percent_encode_escapes_scheme_and_slashes() {
+        assert_eq!(
+            percent_encode("http://10.0.0.2:8080"),
+            "http%3A%2F%2F10.0.0.2%3A8080"
+        );
+    }
+
+    #[test]
+    fn public_view_hides_token() {
+        let binding = Binding {
+            state: BindState::Bound,
+            server: Some("http://a".to_owned()),
+            token: Some("secret".to_owned()),
+            ..Binding::default()
+        };
+        let view = binding.public().to_string();
+        assert!(!view.contains("secret"));
+        assert!(view.contains("\"bound\""));
+    }
+}

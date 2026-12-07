@@ -300,7 +300,7 @@ where
     //     秘密；而且页面必须能打开，否则用户连"这机器要口令"都看不到，只能
     //     看到一片空白 —— 那正是本项目花了几轮才消掉的"启动了但没效果"。
     //   * `Status` —— 部署脚本的探活口径，正文只有 `ok` 两个字。
-    let grant = match cfg.token_gate() {
+    let grant = match crate::binding::gate(&cfg) {
         Some(gate) if !matches!(route, Route::Static(_) | Route::Status) => {
             match gate.check_request(&headers, path) {
                 Some(grant) => Some(grant),
@@ -337,6 +337,25 @@ where
             "Forbidden",
             "text/plain; charset=utf-8",
             b"403 Forbidden\n",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 未绑定 = 刚初始化的云机。此时可能一个口令都还没有（见 `binding::adopt_into`），
+    // 所以"能打开页面"是必须的 —— 但一个还没人认领的机器不该同时是一个可写文件
+    // 服务器：上传（写盘）、文件树（读任意上传目录）、切传输（会打断在看的页面）
+    // 三类在绑定前一律 409。其余面（探活、串流、控制动作）照常，否则管理员连
+    // 画质面板都点不动，也就没法在绑定前做任何验收。
+    if !crate::binding::is_bound()
+        && matches!(route, Route::Upload | Route::Files { .. } | Route::Switch)
+    {
+        write_http(
+            &mut stream,
+            409,
+            "Conflict",
+            "application/json; charset=utf-8",
+            br#"{"ok":false,"code":"binding_required","error":"this machine is not bound yet; bind it from the game server (POST /api/v1/control/binding/request) first"}"#,
         )
         .await?;
         return Ok(());
