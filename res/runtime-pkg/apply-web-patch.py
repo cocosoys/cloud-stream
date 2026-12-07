@@ -13,12 +13,16 @@
 
 **脚本来源分两种，这是本脚本唯一需要动脑的地方：**
 
-  * `web-binding.js` / `web-quality.js` 属于前端 UI，源码在
+  * `web-binding.js` 属于前端 UI，源码在
     `cloud-stream-web:addons/selkies-dashboard/src/overlays/`，构建后落到
-    bundle 的 `overlays/` 目录里。所以它们**优先从 bundle 自身取** —— 这个仓库
+    bundle 的 `overlays/` 目录里。所以它**优先从 bundle 自身取** —— 这个仓库
     不再保存第二份源码，避免"改了前端忘了改这里"的分裂。
   * `web-keepalive.js` 不属于 UI：它接管重连协议，和 stream-server 的会话生命周期
     绑在一起，所以仍由本仓库提供、由本脚本塞进 bundle 根目录。
+
+画质档位（原来也是这里注入的 `web-quality.js`）已经并入前端 Video Settings 的
+radio 组（`Sidebar.jsx: QUALITY_TIERS`），跟着 app chunk 一起出包，不再是补丁脚本。
+所以清单里没有它：继续注入会和面板里的那一组构成"两个入口管一件事"。
 
 脚本清单是**显式**的，不是"目录里有什么就注入什么"：哪天有人在同目录放了
 一个调试脚本，自动注入会把它带进生产包，而这种事只在浏览器控制台里看得出来。
@@ -37,7 +41,7 @@ DST = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / "selkies-web-patched.zi
 
 # 顺序即注入顺序：keepalive 必须在最前（它要尽可能早地接管重连），其余谁先谁后
 # 只影响 DOM 里的位置，不影响行为。
-SCRIPTS = ["web-keepalive.js", "web-binding.js", "web-quality.js"]
+SCRIPTS = ["web-keepalive.js", "web-binding.js"]
 
 # 由前端构建产出、位于 bundle 的 overlays/ 下的脚本。
 OVERLAY_DIR = "overlays"
