@@ -29,6 +29,8 @@
 //! 与之配套的两个控制端点（`只读 + 少量控制` 里的那一小半）：
 //! * `POST /api/v1/control/capture/restart` —— 重开采集器与编码器。
 //! * `POST /api/v1/control/session/kick` —— 踢掉当前会话，客户端会自己重连。
+//! * `POST /api/v1/control/quality/<tier>` —— 切换被控机的画质档位
+//!   （`high` / `balanced` / `turbo`），改的是客户端 `options.txt`，需要重启才生效。
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1072,6 +1074,14 @@ where
     if action.starts_with("kiosk/") {
         return handle_kiosk(stream, action, body, cfg).await;
     }
+    // 画质档位：写被控机的 options.txt，再按部署方式决定怎么重启客户端。
+    //
+    // 为什么不是一个"渲染参数"而是一次文件写入 + 重启：档位影响的是客户端到底
+    // 画多少东西（视距、树叶透明、平滑光照、mipmap），而这些只有 MC 启动时读
+    // `options.txt` 才吃进去。服务端没有、也不该有"热切换客户端画质"的能力。
+    if action.starts_with("quality/") {
+        return handle_quality(stream, action, cfg, game).await;
+    }
     // 游戏托管：三个动作。
     //
     // 没启用时统一 404（而不是 200 + `state=stopped`）：一个不做游戏托管的部署
@@ -1309,11 +1319,121 @@ where
                 "error": "unknown control action",
                 "action": other,
                 "known": ["capture/restart", "session/kick", "session/kick/<id>", "session/take/<id>",
-                          "game/start", "game/stop", "game/restart"],
+                          "game/start", "game/stop", "game/restart",
+                          "quality/high", "quality/balanced", "quality/turbo"],
             }))
             .await
         }
     }
+}
+
+/// `POST /api/v1/control/quality/<tier>` —— 切换被控机的画质档位。
+///
+/// 档位不是服务端自己的状态，它写的是**被控机**上客户端的 `options.txt`
+/// （只动 `renderDistance` / `fancyGraphics` / `ao` / `mipmapLevels` 四个键），
+/// 因此响应里的 `restart` 才是真正要看的字段：
+/// * `game` —— 由游戏托管重启了客户端（`--game` 且重启成功）；
+/// * `command` —— 按 `CLOUD_STREAM_QUALITY_RESTART` 里的部署脚本重启；
+/// * `required` —— 没人能替部署重启，得人工重启客户端才生效。
+///
+/// 环境变量：
+/// * `CLOUD_STREAM_QUALITY_SCRIPT` 切档脚本，默认 `/home/user/mc-presets/mc-quality.py`；
+/// * `CLOUD_STREAM_QUALITY_RESTART` 重启客户端的 `sh -c` 命令（未启用游戏托管时用）。
+async fn handle_quality<S>(
+    stream: &mut S,
+    action: &str,
+    cfg: &Config,
+    game: Option<&std::sync::Arc<crate::game::GameHost>>,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    const TIERS: [&str; 3] = ["high", "balanced", "turbo"];
+
+    let tier = action.strip_prefix("quality/").unwrap_or("");
+    if !TIERS.contains(&tier) {
+        return json_reply(stream, 400, "Bad Request", json!({
+            "ok": false,
+            "action": action,
+            "error": "unknown quality tier",
+            "known": TIERS,
+        }))
+        .await;
+    }
+
+    let script = std::env::var("CLOUD_STREAM_QUALITY_SCRIPT")
+        .unwrap_or_else(|_| "/home/user/mc-presets/mc-quality.py".to_owned());
+    if !std::path::Path::new(&script).exists() {
+        // 404 而不是 200：没装切档脚本的机器上答"已切换"，运维会去怪
+        // 客户端不认档位，而实际是这个部署根本没这个能力（同 kiosk 的口径）。
+        return json_reply(stream, 404, "Not Found", json!({
+            "ok": false,
+            "action": action,
+            "error": "quality switching is not provisioned on this machine",
+            "script": script,
+        }))
+        .await;
+    }
+
+    let applied = tokio::process::Command::new("python3")
+        .arg(&script)
+        .arg(tier)
+        .output()
+        .await;
+    let (ok, detail) = match applied {
+        Ok(out) if out.status.success() => (
+            true,
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        ),
+        Ok(out) => (
+            false,
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
+        Err(err) => (false, format!("{script}: {err}")),
+    };
+    if !ok {
+        return json_reply(stream, 500, "Internal Server Error", json!({
+            "ok": false,
+            "action": action,
+            "tier": tier,
+            "error": detail,
+        }))
+        .await;
+    }
+
+    let mut restart = "required";
+    let mut game_status = Value::Null;
+    if let Some(host) = game {
+        match host.restart(cfg).await {
+            Ok(status) => {
+                restart = "game";
+                game_status = serde_json::to_value(&status).unwrap_or(Value::Null);
+            }
+            // 重启失败不等于切档失败：options.txt 已经落盘，下一次谁把客户端
+            // 拉起来就吃到新档位。所以这里只告警，仍然回 200 + restart=required。
+            Err(err) => log::warn!("quality: game restart failed: {err}"),
+        }
+    } else if let Ok(cmd) = std::env::var("CLOUD_STREAM_QUALITY_RESTART") {
+        match tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .spawn()
+        {
+            Ok(_) => restart = "command",
+            Err(err) => log::warn!("quality: restart command failed: {err}"),
+        }
+    }
+
+    log::info!("quality: tier={tier} applied ({restart})");
+    json_reply(stream, 200, "OK", json!({
+        "ok": true,
+        "action": action,
+        "tier": tier,
+        "applied": detail,
+        "restart": restart,
+        "game": game_status,
+    }))
+    .await
 }
 
 async fn json_reply<S>(
