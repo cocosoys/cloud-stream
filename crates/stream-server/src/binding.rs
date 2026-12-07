@@ -468,7 +468,23 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
         })
         .to_string();
         match request_json("POST", &format!("{server}{CLOUD_BASE}/bind"), Some(&token), Some(&body)) {
-            Ok((status, _)) if (200..300).contains(&status) => {
+            Ok((status, text)) if (200..300).contains(&status) => {
+                // SOYS 网关把业务结果放在 `{code,msg,data}` 里，HTTP 可能仍是 200。
+                // 只看状态码会把 409（地址已被别的机器绑走）记成"同步成功"，
+                // 之后每次下发都是 401，而日志里写着一切正常。
+                if let Some(code) = envelope_code(&text) {
+                    if !(200..300).contains(&code) {
+                        let msg = format!(
+                            "同步口令被拒：业务码 {code} {}",
+                            text.chars().take(200).collect::<String>()
+                        );
+                        log::warn!("binding: {msg}");
+                        record_error(Some(msg));
+                        // 这里不再拉配置：被拒的绑定必然 401，拉一次只会把 409 的原因
+                        // 覆盖成"口令不匹配"，反而更难查。
+                        return;
+                    }
+                }
                 log::info!("binding: 口令已同步给 {server}（HTTP {status}）");
                 record_error(None);
             }
@@ -584,13 +600,20 @@ fn pull_profile(server: &str, token: &str, address: &str, target: Option<PathBuf
             return;
         }
     };
-    let Some(config) = parsed.get("config").and_then(Value::as_object) else {
+    // WebGame 的回包是 AjaxResult 信封（{code,msg,data}），config/revision 在 data 里；
+    // 但配置下发这个契约本身只承诺"给我一份 config"，所以两种形状都认 ——
+    // 直接把裸对象当回包的老实现在这里继续有效，不会因为服务端换了信封就静默丢配置。
+    let root = parsed
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(&parsed);
+    let Some(config) = root.get("config").and_then(Value::as_object) else {
         let msg = "配置回包缺少 config 对象".to_owned();
         log::warn!("binding: {msg}");
         record_error(Some(msg));
         return;
     };
-    let revision = parsed.get("revision").and_then(Value::as_u64);
+    let revision = root.get("revision").and_then(Value::as_u64);
 
     let Some(path) = target.or_else(profile_target) else {
         let msg = "找不到配置文件，无法应用下发配置".to_owned();
@@ -659,6 +682,15 @@ fn pull_profile(server: &str, token: &str, address: &str, target: Option<PathBuf
         let clone = guard.clone();
         let _ = persist(&clone);
     }
+}
+
+/// 从 `{code,...}` 信封里取业务码；不是信封（裸对象/空串）返回 `None`。
+///
+/// 存在的原因：游戏服是 SOYS 网关，业务失败也常常回 200 + `code:409`。
+/// 只看 HTTP 状态码会把失败记成成功，这是唯一一处必须看包体的地方。
+fn envelope_code(text: &str) -> Option<i64> {
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    parsed.get("code").and_then(Value::as_i64)
 }
 
 /// TOML 只吃标量；数组/表在这套下发协议里不支持（没有一项配置是数组）。
