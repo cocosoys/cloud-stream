@@ -1,0 +1,24 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   C:\Users\user\Desktop\cloud-stream\crates\setup\Cargo.toml
+workspace: C:\Users\user\Desktop\cloud-stream\Cargo.toml
+warning: error deleting lock file for incremental compilation session directory `\\?\C:\Users\user\Desktop\cloud-stream\target\debug\incremental\build_script_build-1ly29pkm00y4w\s-hngrvu402t-1r3x8rd.lock`: 拒绝访问。 (os error 5)
+
+warning: `hbb_common` (build script) generated 1 warning
+warning: error deleting lock file for incremental compilation session directory `\\?\C:\Users\user\Desktop\cloud-stream\target\debug\incremental\build_script_build-2d926resq9zkb\s-hngrwuc6mf-sgsoqz.lock`: 拒绝访问。 (os error 5)
+
+warning: `base` (build script) generated 1 warning
+vendor\hbb_common\src\password_security.rs:213:9: warning: the item `secretbox` is imported redundantly
+vendor\hbb_common\src\fingerprint.rs:251:17: warning: unknown lint: `static_mut_refs`
+vendor\hbb_common\src\fingerprint.rs:283:17: warning: unknown lint: `static_mut_refs`
+warning: `hbb_common` (lib) generated 3 warnings
+warning: scrap@0.5.0: cargo:rustc-check-cfg requires -Zcheck-cfg flag
+vendor\scrap\src\common\vpxcodec.rs:321:13: warning: unreachable pattern
+warning: `scrap` (lib) generated 1 warning
+    Checking stream-server v0.4.1 (C:\Users\user\Desktop\cloud-stream\crates\stream-server)
+crates\stream-server\src\dispatch\display_win.rs:134:13: warning: value assigned to `last_err` is never read
+crates\stream-server\src\http\ws_media.rs:241:17: warning: variable does not need to be mutable
+crates\stream-server\src\signaling\websession.rs:616:13: warning: variable does not need to be mutable
+crates\stream-server\src\signaling\websession.rs:580:5: warning: field `audio_started` is never read
+crates\stream-server\src\webrtc\mod.rs:115:5: warning: field `mic_started` is never read
+warning: `stream-server` (lib) generated 5 warnings (run `cargo fix --lib -p stream-server` to apply 2 suggestions)
+    Finished dev [unoptimized + debuginfo] target(s) in 4.66s

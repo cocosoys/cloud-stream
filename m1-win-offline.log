@@ -1,0 +1,9 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   C:\Users\user\Desktop\cloud-stream\crates\setup\Cargo.toml
+workspace: C:\Users\user\Desktop\cloud-stream\Cargo.toml
+error: process didn't exit successfully: `rustc -vV` (exit code: 1)
+--- stderr
+error: missing manifest in toolchain '1.75.0-x86_64-pc-windows-msvc'
+help: this may happen if the toolchain installation was interrupted
+help: try reinstalling or updating the toolchain
+

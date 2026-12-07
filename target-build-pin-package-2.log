@@ -1,0 +1,29 @@
+
+[1] 预检
+      OK   cargo / npm 就位（-PackageOnly：不检查被控机）
+
+[2] 构建后端（cargo build --release -p stream-server）
+      OK   MSVC 14.44.35207 / SDK 10.0.22621.0
+      OK   built in 1.4s
+      OK   本机 exe 21.2 MB  md5=20D7D18587B8C877765E56B29D74884C
+      OK   本机 ViGEmClient.dll 140288 B  md5=91BA893E750B2FDCCD142FDA9BA2DE2F
+
+[3] 汇总产物（target\output\cloud-stream）
+      OK   产物目录 C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream
+      OK     exe 21.2 MB / 前端 2022 文件 3.6 MB / 证书 无（首次启动本机生成）
+      OK     C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream.zip（9.48 MB）
+      !!   证书不随包分发：首次 --run 会按本机上报 IP 生成唯一证书，并由启动上报把指纹登记到 WebGame。
+      ..   编安装器（--features embed，payload = C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream）
+      OK   安装器 stream-setting.exe（9.2 MB，自带整包）md5=CCA20DE019BFA84028C67BEC2DC379B9
+      ..   编运行根里的控制台（不带 embed）
+      ..   编向导版安装器（Inno，payload = C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream）
+      OK   向导版 cloud-stream-setup.exe（8.0 MB，中文向导）md5=9F240FAFE027E4AECEBB3712E313408F
+      ..   收前端树（heat，近两千个文件）
+      ..   编 MSI（WiX，payload = C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream）
+      ..   编运行根里的控制台（不带 embed）
+      !!   C:\Users\user\Desktop\cloud-stream\target\wix-tools\bin\candle.exe 退出码 104，日志尾部（C:\Users\user\Desktop\cloud-stream\target\deploy-build.log）：
+           cloud-stream.wxs
+           C:\Users\user\Desktop\cloud-stream\toolchain\wix\cloud-stream.wxs(178) : error CNDL0104 : Not a valid source file; detail: XML 注释中不能包含“--”，并且“-”不能是最后一个字符。 第 178 行，位置 26。
+
+部署失败：C:\Users\user\Desktop\cloud-stream\target\wix-tools\bin\candle.exe 失败
+被控机没有被改动（失败发生在切换之前）

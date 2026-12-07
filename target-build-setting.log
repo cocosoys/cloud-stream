@@ -1,0 +1,20 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   C:\Users\user\Desktop\cloud-stream\crates\setup\Cargo.toml
+workspace: C:\Users\user\Desktop\cloud-stream\Cargo.toml
+warning: stream-setting@0.1.0: stream-setting: 未开 embed，exe 里没有安装包
+   Compiling stream-setting v0.1.0 (C:\Users\user\Desktop\cloud-stream\crates\setup)
+error: linker `link.exe` not found
+  |
+  = note: program not found
+
+note: the msvc targets depend on the msvc linker but `link.exe` was not found
+
+note: please ensure that Visual Studio 2017 or later, or Build Tools for Visual Studio were installed with the Visual C++ option.
+
+note: VS Code is a different product, and is not sufficient.
+
+The following warnings were emitted during compilation:
+
+warning: stream-setting@0.1.0: stream-setting: 未开 embed，exe 里没有安装包
+
+error: could not compile `stream-setting` (bin "stream-setting") due to previous error

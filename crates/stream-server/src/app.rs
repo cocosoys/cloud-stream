@@ -300,6 +300,9 @@ pub async fn run() -> anyhow::Result<()> {
     if cfg.no_hdr {
         log::info!("HDR duplication disabled by --no-hdr (VMware SVGA fallback)");
     }
+    // 启动时刻先钉住：`restart_required()` 拿它当基准，晚一步就会被摇到
+    // "配置已生效"那一边（见 `binding::mark_started`）。
+    crate::binding::mark_started();
     // "配置从哪来"必须留下一条：之后每一次"我改了为什么没生效"，
     // 答案不是这一行（就是那份文件），就是这一行不存在（根本没有文件）。
     match cfg.config_source.as_deref() {

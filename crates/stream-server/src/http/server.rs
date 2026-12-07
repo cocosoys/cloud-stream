@@ -300,8 +300,17 @@ where
     //     秘密；而且页面必须能打开，否则用户连"这机器要口令"都看不到，只能
     //     看到一片空白 —— 那正是本项目花了几轮才消掉的"启动了但没效果"。
     //   * `Status` —— 部署脚本的探活口径，正文只有 `ok` 两个字。
+    //   * `Control{binding/*}` —— 绑定面。它是口令墙之前的引导通道：
+    //     `request` 由游戏服发起（ERP 手里永远没有 `--auth-token`，白名单也
+    //     从不下发它），`bind|unbind` 用云机自己的 `X-Cloud-Key` 兜底，页面
+    //     上的绑定浮层则跑在同一源里、拿不到口令。把这条路关在口令墙后面，
+    //     等于"云机一旦带口令启动就永远绑不上"——端到端跑的时候正是这么炸的。
+    let binding_surface = matches!(
+        &route,
+        Route::Control { action } if action.starts_with("binding/")
+    );
     let grant = match crate::binding::gate(&cfg) {
-        Some(gate) if !matches!(route, Route::Static(_) | Route::Status) => {
+        Some(gate) if !(matches!(route, Route::Static(_) | Route::Status) || binding_surface) => {
             match gate.check_request(&headers, path) {
                 Some(grant) => Some(grant),
                 None => {
@@ -330,7 +339,11 @@ where
     // #110: 身份里现在带着租户与角色 —— 策略与 `/api/v1/health` 的过滤都从
     // 这里取判据，而不是从"有没有出示令牌"反推。
     let principal = crate::security::token::principal(peer, grant.clone());
-    if !crate::security::allow(surface_of(&route), &principal) {
+    // 绑定面同样绕开策略表：它必须在"没有任何身份"时也能走 —— 游戏服的
+    // `request` 与页面浮层的 `status/bind` 都是匿名调用，`unbind` 自带
+    // `X-Cloud-Key`。策略表里 `Control` 面是给"已认领机器"的运维动作准备的，
+    // 拿它挡引导通道只会把绑定永远锁死。
+    if !binding_surface && !crate::security::allow(surface_of(&route), &principal) {
         write_http(
             &mut stream,
             403,

@@ -1,0 +1,42 @@
+
+[1] 预检
+      OK   cargo / npm 就位（-PackageOnly：不检查被控机）
+
+[2] 构建后端（cargo build --release -p stream-server）
+      OK   MSVC 14.44.35207 / SDK 10.0.22621.0
+      OK   built in 1.2s
+      OK   本机 exe 21.2 MB  md5=20D7D18587B8C877765E56B29D74884C
+      OK   本机 ViGEmClient.dll 140288 B  md5=91BA893E750B2FDCCD142FDA9BA2DE2F
+
+[3] 汇总产物（target\output\cloud-stream）
+      OK   产物目录 C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream
+      OK     exe 21.2 MB / 前端 2022 文件 3.6 MB / 证书 无（首次启动本机生成）
+      OK     C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream.zip（9.48 MB）
+      !!   证书不随包分发：首次 --run 会按本机上报 IP 生成唯一证书，并由启动上报把指纹登记到 WebGame。
+      ..   编安装器（--features embed，payload = C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream）
+      OK   安装器 stream-setting.exe（9.2 MB，自带整包）md5=AECE0A64D469287443E2D8B843CAD946
+      ..   编运行根里的控制台（不带 embed）
+      ..   编向导版安装器（Inno，payload = C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream）
+      OK   向导版 cloud-stream-setup.exe（8.0 MB，中文向导）md5=8574BCCDCCD314508040FFF725E4FE2D
+      ..   收前端树（heat，近两千个文件）
+      ..   编 MSI（WiX，payload = C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream）
+      ..   编运行根里的控制台（不带 embed）
+      OK   MSI cloud-stream.msi（8.1 MB，v0.4.1）md5=F4F43CBFE70F0A8F5942422B1398C612
+
+[4] PackageOnly：到此为止（未碰被控机）
+      ..   logs                   <dir>  0 个文件
+      ..   manifest.json                 905 B
+      ..   README.txt                  5,694 B
+      ..   selkies-web            <dir>  2022 个文件
+      ..   stream-config.toml          8,068 B
+      ..   stream-server.exe      22,277,632 B
+      ..   vcruntime140.dll          124,544 B
+      ..   ViGEmClient.dll           140,288 B
+      OK   运行根 25.2 MB / 2028 文件（前端 2022）
+      OK   压缩包 9.5 MB  md5=336BBF0D5E37C00794D60D4A943EBE83
+      ..   运行根 C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream
+      ..   压缩包 C:\Users\user\Desktop\cloud-stream\target\output\cloud-stream.zip
+      ..   便携安装器 stream-setting.exe（9.2 MB，自带整包）
+      ..   向导安装器 cloud-stream-setup.exe（8.0 MB，中文向导 / 自选目录 / 控制面板卸载项）
+      ..   MSI cloud-stream.msi（8.1 MB，msiexec /qn 静默 / INSTALLDIR= 指定目录 / 组策略与 SCCM 可推）
+      !!   发给别人装：拷 cloud-stream-setup.exe —— 向导、可以自己选目录、装完在"应用和功能"里能卸。只想要一个文件、不想看向导：拷 stream-setting.exe，它自带整包，双击就是控制台。要批量推/让它归 msiexec 管：用 cloud-stream.msi。整包目录与 zip 是给"已经有任务在跑、只换文件"的部署路径用的。

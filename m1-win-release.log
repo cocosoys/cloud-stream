@@ -1,0 +1,41 @@
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   C:\Users\user\Desktop\cloud-stream\crates\setup\Cargo.toml
+workspace: C:\Users\user\Desktop\cloud-stream\Cargo.toml
+   Compiling ring v0.17.14
+   Compiling zstd-sys v2.0.11+zstd.1.5.6
+   Compiling machine-uid v0.3.0 (https://github.com/rustdesk-org/machine-uid#381ff579)
+   Compiling scrap v0.5.0 (C:\Users\user\Desktop\cloud-stream\vendor\scrap)
+   Compiling rustls v0.23.28
+   Compiling stream-server v0.4.1 (C:\Users\user\Desktop\cloud-stream\crates\stream-server)
+   Compiling rustls-webpki v0.103.16
+   Compiling stun v0.8.0 (https://github.com/rustdesk-org/webrtc?rev=49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63#49c89bd8)
+   Compiling x509-parser v0.16.0
+   Compiling zstd-safe v7.1.0
+   Compiling rcgen v0.13.2
+   Compiling turn v0.10.0 (https://github.com/rustdesk-org/webrtc?rev=49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63#49c89bd8)
+   Compiling webrtc-ice v0.13.0 (https://github.com/rustdesk-org/webrtc?rev=49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63#49c89bd8)
+   Compiling webrtc-dtls v0.12.0 (https://github.com/rustdesk-org/webrtc?rev=49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63#49c89bd8)
+   Compiling tokio-rustls v0.26.0
+   Compiling tungstenite v0.29.0
+   Compiling zstd v0.13.1
+   Compiling tokio-tungstenite v0.29.0 (https://github.com/rustdesk-org/tokio-tungstenite?rev=c241b11b03de4881faf1ecd2fe6e867c92f3013b#c241b11b)
+   Compiling webrtc v0.13.0 (https://github.com/rustdesk-org/webrtc?rev=49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63#49c89bd8)
+   Compiling rustls-platform-verifier v0.6.2
+   Compiling hbb_common v0.1.0 (C:\Users\user\Desktop\cloud-stream\vendor\hbb_common)
+vendor\hbb_common\src\password_security.rs:213:9: warning: the item `secretbox` is imported redundantly
+vendor\hbb_common\src\fingerprint.rs:251:17: warning: unknown lint: `static_mut_refs`
+vendor\hbb_common\src\fingerprint.rs:283:17: warning: unknown lint: `static_mut_refs`
+warning: scrap@0.5.0: cargo:rustc-check-cfg requires -Zcheck-cfg flag
+   Compiling base v0.1.0 (C:\Users\user\Desktop\cloud-stream\vendor\base)
+vendor\base\src\platform\mod.rs:65:17: warning: unknown lint: `static_mut_refs`
+vendor\scrap\src\common\vpxcodec.rs:321:13: warning: unreachable pattern
+warning: `scrap` (lib) generated 1 warning
+crates\stream-server\src\dispatch\display_win.rs:134:13: warning: value assigned to `last_err` is never read
+crates\stream-server\src\http\ws_media.rs:241:17: warning: variable does not need to be mutable
+crates\stream-server\src\signaling\websession.rs:616:13: warning: variable does not need to be mutable
+crates\stream-server\src\signaling\websession.rs:580:5: warning: field `audio_started` is never read
+crates\stream-server\src\webrtc\mod.rs:115:5: warning: field `mic_started` is never read
+warning: `base` (lib) generated 1 warning
+warning: `hbb_common` (lib) generated 3 warnings
+warning: `stream-server` (lib) generated 5 warnings (run `cargo fix --lib -p stream-server` to apply 2 suggestions)
+    Finished release [optimized] target(s) in 4m 04s

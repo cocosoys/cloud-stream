@@ -206,6 +206,17 @@ fn started_at() -> u64 {
     *STARTED.get_or_init(epoch)
 }
 
+/// 进程启动时刻，必须在开机时主动钉一次（`app::run` 里）。
+///
+/// 懒初始化看着更省事，但 `restart_required()` 的判据是"配置写入时刻 > 启动
+/// 时刻"：谁先调用谁定时间。如果第一次调用发生在配置写入之后（页面上第一次
+/// 轮询 `binding/status` 通常正是这时候），启动时刻就被记成了"现在"，于是
+/// 刚下发的新配置被判定为"不需要重启" —— 界面说不用重启，用户就不会重启，
+/// 而他看到的画面仍然是旧参数。
+pub fn mark_started() {
+    let _ = started_at();
+}
+
 fn epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -412,9 +423,22 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
                     guard.server_name = Some(name.to_owned());
                     let clone = guard.clone();
                     let _ = persist(&clone);
-                    return Ok(clone);
                 }
-                return Ok(guard.clone());
+                let same = guard.clone();
+                drop(guard);
+                // 幂等这一次也要重新拉一遍配置：这是 ERP「保存配置」唯一能用
+                // 的推动方式（保存只写台账，云机不会自己轮询）。少了这一步，
+                // 界面上写着"云机下次拉取生效"，而"下次"只发生在重新绑定或
+                // 换机 —— 也就是永远不来。
+                if let Some(token) = same.token.clone() {
+                    let address = self_address(cfg);
+                    let target = cfg.config_source.clone();
+                    let server_for_pull = server.clone();
+                    std::thread::spawn(move || {
+                        pull_profile(&server_for_pull, &token, &address, target);
+                    });
+                }
+                return Ok(same);
             }
             let owner = guard
                 .server_name
