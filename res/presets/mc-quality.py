@@ -10,6 +10,7 @@
 
 只改写 options.txt 中受管的 4 个键，其余玩家设置保持原样。
 """
+import os
 import sys
 
 TIERS = {
@@ -32,7 +33,8 @@ TIERS = {
         "mipmapLevels": "0",
     },
 }
-OPTIONS = "/home/user/mc/options.txt"
+GAME_DIR = os.environ.get("MC_GAME_DIR", "/home/user/mc")
+OPTIONS = os.path.join(GAME_DIR, "options.txt")
 KEY = "mcQualityTier"
 
 
@@ -68,6 +70,13 @@ def main():
     if tier not in TIERS:
         print(f"unknown tier: {tier}\navailable: {' '.join(TIERS)}", file=sys.stderr)
         return 2
+
+    if not os.path.exists(OPTIONS):
+        print(
+            f"找不到客户端配置: {OPTIONS}（MC_GAME_DIR={GAME_DIR}）；请把 MC_GAME_DIR 指向真实客户端的 gameDir",
+            file=sys.stderr,
+        )
+        return 3
 
     want = dict(TIERS[tier])
     want[KEY] = tier

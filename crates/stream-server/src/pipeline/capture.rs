@@ -21,7 +21,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use scrap::{Capturer, Display, Frame, TraitCapturer, TraitPixelBuffer};
 
@@ -693,6 +693,10 @@ fn run_scrap(shared: Arc<Shared>, display: u32) {
     };
     shared.mark_ready(source.width, source.height, source.is_gdi());
     log::info!("capture worker started (poll {CAPTURE_POLL:?})");
+    // 外部改桌面分辨率（玩家 F11 全屏、xrandr、热插拔）会让 X 重建 root，
+    // 挂在旧 root 上的 damage 订阅从此不再报事件：画面永久静止、每轮只有
+    // repeat，日志里一个错都没有。按几何变化重开采集器兜底，500ms 探一次。
+    let mut last_geom = Instant::now();
 
     loop {
         if shared.stop.load(Ordering::Relaxed) {
@@ -739,7 +743,29 @@ fn run_scrap(shared: Arc<Shared>, display: u32) {
                     mb = guard;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if last_geom.elapsed() >= Duration::from_millis(500) {
+                    last_geom = Instant::now();
+                    if let Some(g) = geometry_at(display) {
+                        if g.width != source.width || g.height != source.height {
+                            log::warn!(
+                                "capture: desktop {}x{} -> {}x{}，重开采集器（damage 订阅已随 root 失效）",
+                                source.width,
+                                source.height,
+                                g.width,
+                                g.height
+                            );
+                            match CaptureSource::open_at(display) {
+                                Ok(next) => {
+                                    source = next;
+                                    shared.mark_ready(source.width, source.height, source.is_gdi());
+                                }
+                                Err(err) => log::warn!("capture: reopen failed: {err:#}"),
+                            }
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 // Publish once; the beat loop decides rebuild vs GDI fallback.
                 let mut mb = shared.lock();
