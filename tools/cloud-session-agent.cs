@@ -658,6 +658,20 @@ public static class CloudSessionAgent
         return "http://" + ServerHost + ":" + ServerPort;
     }
 
+    /** 从 java 路径推断主版本，写进实例 JSON 的 java.major。
+        以前这里硬编码 8，导致 1.20.1（需要 Java 17）按 Java 8 的启动参数跑，客户端直接起不来。
+        覆盖 jdk8 / jdk-8 / jdk17 / jdk-21 / jdk1.8 等常见命名。 */
+    static int GuessJavaMajor(string p)
+    {
+        if (string.IsNullOrEmpty(p)) return 8;
+        var m = System.Text.RegularExpressions.Regex.Match(p, @"jdk[-_ ]?(\d+)(?:\.(\d+))?",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!m.Success) return 8;
+        int a = int.Parse(m.Groups[1].Value);
+        if (a == 1 && m.Groups[2].Success) a = int.Parse(m.Groups[2].Value);
+        return a >= 8 ? a : 8;
+    }
+
     /** 把当前状态推给 WebGame，并从响应里取最新的推送间隔（配置永远以服务器为准）。 */
     static void PushProgress()
     {
@@ -778,7 +792,9 @@ public static class CloudSessionAgent
                 Directory.CreateDirectory(sessionDir);
                 CopyTree(Path.Combine(clientDir, "mods"), Path.Combine(sessionDir, "mods"));
                 File.WriteAllText(Path.Combine(sessionDir, "options.txt"),
-                    "version:" + Version + "\r\nfullscreen:false\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\nonboardAccessibility:false\r\noverrideWidth:1920\r\noverrideHeight:1080\r\n", new UTF8Encoding(false));
+                    // pauseOnLostFocus:false —— 云机窗口永远不是"用户焦点"，默认值 true 会让游戏
+                    // 一失焦就弹 Game Menu，串流画面永远停在菜单上（1.12.2/1.20.1 实测都这样）
+                    "version:" + Version + "\r\nfullscreen:false\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\npauseOnLostFocus:false\r\nonboardAccessibility:false\r\noverrideWidth:1920\r\noverrideHeight:1080\r\n", new UTF8Encoding(false));
                 // log4j 永远写 cwd（=客户端目录），每会话清一次，避免跨会话串日志
                 var logDir = Path.Combine(clientDir, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
@@ -788,7 +804,7 @@ public static class CloudSessionAgent
                     + "  \"name\": \"cloud session " + sessionId + "\",\r\n"
                     + "  \"client_dir\": \"clients/" + ClientDirName + "\",\r\n"
                     + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
-                    + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": 8, \"heap_mb\": 2048},\r\n"
+                    + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": " + GuessJavaMajor(JavaPath) + ", \"heap_mb\": 2048},\r\n"
                     + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + ServerPort + "\", \"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
                     + "  \"display\": {\"model\": \"windowed\"},\r\n"
                     + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
