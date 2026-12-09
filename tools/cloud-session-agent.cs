@@ -136,6 +136,42 @@ public static class CloudSessionAgent
         }
     }
 
+    /** 从 <game_root>\instances\<game_instance>.json 读 client_dir / game.version / java.path，
+        补上命令行没给的 --target-dir / --version / --java。读取失败只记日志、沿用默认值，不阻断启动。 */
+    static void DeriveFromInstance(bool keepDir, bool keepVersion, bool keepJava)
+    {
+        string id = InstanceId == null ? "" : InstanceId.Trim();
+        if (id.Length == 0) return;
+        string file = Path.Combine(GamesRoot, "instances", id + ".json");
+        if (!File.Exists(file))
+        {
+            Say("instance=" + id + ": 没找到 " + file + "，沿用默认 targetDir=" + ClientDirName + " version=" + Version + " java=" + JavaPath);
+            return;
+        }
+        try
+        {
+            string text = File.ReadAllText(file);
+            var mDir = System.Text.RegularExpressions.Regex.Match(text, "\"client_dir\"\\s*:\\s*\"([^\"]+)\"");
+            var mVer = System.Text.RegularExpressions.Regex.Match(text, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+            var mJava = System.Text.RegularExpressions.Regex.Match(text, "\"java\"\\s*:\\s*\\{[^}]*\"path\"\\s*:\\s*\"([^\"]+)\"");
+            string dir = mDir.Success ? mDir.Groups[1].Value.Trim() : "";
+            string ver = mVer.Success ? mVer.Groups[1].Value.Trim() : "";
+            // json 里的路径是转义过的（\\ 表示一个 \），还原后再判存在性
+            string java = mJava.Success ? mJava.Groups[1].Value.Trim().Replace("\\\\", "\\") : "";
+            if (dir.StartsWith("clients/")) dir = dir.Substring(8);
+            else if (dir.StartsWith("clients\\")) dir = dir.Substring(8);
+            if (!keepDir && dir.Length > 0) ClientDirName = dir;
+            if (!keepVersion && ver.Length > 0) Version = ver;
+            if (!keepJava && java.Length > 0 && File.Exists(java)) JavaPath = java;
+            Say("instance=" + id + " -> targetDir=" + ClientDirName + " version=" + Version
+                + " java=" + JavaPath + "（派生自 instances/" + id + ".json）");
+        }
+        catch (Exception e)
+        {
+            Say("instance=" + id + ": 读 " + file + " 失败：" + e.Message + "（沿用默认值）");
+        }
+    }
+
     static string FindInstallRoot()
     {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
@@ -192,6 +228,11 @@ public static class CloudSessionAgent
         if (cliServerHost.Length > 0) ServerHost = cliServerHost;
         if (cliServerPort > 0) ServerPort = cliServerPort;
         LogFile = Path.Combine(Root, "logs", "agent.log");
+        // 客户端目录/版本没在命令行里给全时，从 <game_root>\instances\<game_instance>.json 派生。
+        // 这样切版本只改 stream-config.toml 的 game_instance 一处，不必再改 run-120.cmd——
+        // 两份真相（cmd 参数 + 配置）一旦漂移，就会出现"配置说 1.20.1、实际起 1.12.2"的怪状。
+        if (cliTarget.Length == 0 || cliVersion.Length == 0 || cliJava.Length == 0)
+            DeriveFromInstance(cliTarget.Length > 0, cliVersion.Length > 0, cliJava.Length > 0);
         if (CloudKey.Trim().Length == 0)
         {
             Say("auth_token 为空：请先启动 stream-server 让它生成口令，或用 --key 指定与 WebGame cloud-key 相同的值。");
