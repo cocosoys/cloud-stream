@@ -28,11 +28,35 @@ public static class CloudSessionAgent
     static string Version = "1.12.2-Forge_14.23.5.2864";
     static string ServerHost = "192.168.59.129";
     static int ServerPort = 25574;
+    /** WebGame 的完整 origin（含 scheme/port），进度推送与配置读取都用它。 */
+    static string McBase = "";
     static object Gate = new object();
     static string CurrentSession = "";
     static string Player = "";
     static string ConfigPath = "";
     static string LogFile = "";
+
+    // ===== 客户端包更新进度（内存态，随进程重启清零） =====
+    // 更新分三段：下载（可能几十秒到几十分钟）→ 校验/解包 → 换目录。只有第一段有百分比。
+    static object UpdateLock = new object();
+    static volatile bool UpRunning = false;
+    static string UpState = "idle";     // idle/queued/downloading/verifying/extracting/swapping/done/failed
+    static long UpBytes = 0;
+    static long UpTotal = 0;
+    static int UpPercent = 0;
+    static long UpSpeed = 0;            // 字节/秒
+    static int UpEta = 0;               // 剩余秒数
+    static string UpError = "";
+    static string UpVersion = "";
+    static long UpStartedAt = 0;        // Unix 秒
+    static long UpFinishedAt = 0;
+    static long UpUpdatedTick = 0;      // Environment.TickCount，用于算"多久没更新"
+    // 这次下发是哪台设备（WebGame 侧下发时带过来；agent 自己不知道数字 id）
+    static string ProgressClientId = "";
+    // 推送间隔由 WebGame 返回的配置决定，默认 5 秒 / 空闲 60 秒
+    static int ProgressIntervalSec = 5;
+    static int IdleIntervalSec = 60;
+    static long LastPushTick = 0;
     // 会话号落盘：代理重启/升级后内存里的 CurrentSession 会丢，而 WebGame 那边
     // 还认为会话在跑——落盘一行就能让双方重新对上（id|player）。
     static string SessionFile { get { return Path.Combine(GamesRoot, "runtime", "session.txt"); } }
@@ -105,6 +129,8 @@ public static class CloudSessionAgent
                 Uri u = new Uri(v.Trim());
                 ServerHost = u.Host;
                 ServerPort = u.IsDefaultPort ? (u.Scheme == "https" ? 443 : 80) : u.Port;
+                // 进度推送要沿用同一个 scheme（E2B 之类走 https 的场景不能硬编码 http）
+                McBase = u.Scheme + "://" + u.Host + ":" + ServerPort;
             }
             catch (Exception) { }
         }
@@ -205,7 +231,13 @@ public static class CloudSessionAgent
         listener.Prefixes.Add("http://+:" + Port + "/");
         try { listener.Start(); }
         catch (Exception ex) { Say("listen failed: " + ex.Message); return 1; }
-        Say("cloud-session-agent listening on " + Port + " (config=" + (ConfigPath.Length == 0 ? "-" : ConfigPath) + ")");
+        Say("cloud-session-agent listening on " + Port + " (config=" + (ConfigPath.Length == 0 ? "-" : ConfigPath)
+            + ", report=" + McUrl() + ")");
+
+        // 进度推送线程：更新期间 5s 一推，空闲时低频推（同时从响应里刷新间隔配置）
+        Thread progressThread = new Thread(delegate() { ProgressLoop(); });
+        progressThread.IsBackground = true;
+        progressThread.Start();
 
         while (true)
         {
@@ -257,6 +289,7 @@ public static class CloudSessionAgent
             if (path == "/session/status") { Respond(ctx, 200, HealthJson()); return; }
             if (path == "/client/verify") { ClientVerify(ctx); return; }
             if (path == "/client/redeploy") { ClientRedeploy(ctx); return; }
+            if (path == "/client/redeploy-status") { ClientRedeployStatus(ctx); return; }
             Respond(ctx, 404, "{\"ok\":false,\"error\":\"not found\"}");
         }
         catch (Exception ex)
@@ -350,7 +383,8 @@ public static class CloudSessionAgent
             + ",\"busy\":" + (CurrentSession.Length > 0 ? "true" : "false") + "}");
     }
 
-    // POST /client/redeploy {url, sha256, version, targetDir}：下载 → 校验 → 解包 → 换目录
+    // POST /client/redeploy {url, sha256, version, targetDir, clientId}
+    // 立刻返回 202，下载/解包在后台线程跑；进度走 /client/redeploy-status 与主动推送。
     static void ClientRedeploy(HttpListenerContext ctx)
     {
         string body = Body(ctx.Request);
@@ -358,46 +392,124 @@ public static class CloudSessionAgent
         string sha = Field(body, "sha256");
         string version = Field(body, "version");
         string targetDir = Field(body, "targetDir");
+        string clientId = Field(body, "clientId");
         if (url.Length == 0) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"url required\"}"); return; }
         if (version.Length == 0) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"version required\"}"); return; }
         if (targetDir.Length > 0 && !Regex.IsMatch(targetDir, "^[A-Za-z0-9._-]{1,64}$"))
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid targetDir\"}"); return; }
+        if (!IsHttpUrl(url))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"url must be http(s)\"}"); return; }
 
         lock (Gate)
         {
             if (CurrentSession.Length > 0)
             { Respond(ctx, 409, "{\"ok\":false,\"error\":\"busy\",\"session\":\"" + CurrentSession + "\"}"); return; }
-            try
+            if (UpRunning)
+            { Respond(ctx, 409, "{\"ok\":false,\"error\":\"already updating\",\"state\":\"" + UpState + "\"}"); return; }
+            UpRunning = true;
+        }
+        if (clientId.Length > 0) ProgressClientId = clientId;
+        if (targetDir.Length > 0) ClientDirName = targetDir;
+        if (version.Length > 0) Version = version;
+        lock (UpdateLock)
+        {
+            UpVersion = version;
+            UpStartedAt = NowSec();
+            UpFinishedAt = 0;
+            UpBytes = 0;
+            UpTotal = 0;
+            UpPercent = 0;
+            UpSpeed = 0;
+            UpEta = 0;
+            UpError = "";
+        }
+        SetProgress("queued", 0, 0, "");
+        Say("redeploy queued: " + url + " -> " + version);
+        Thread worker = new Thread(delegate() { RunRedeploy(url, sha, version); });
+        worker.IsBackground = true;
+        worker.Start();
+        Respond(ctx, 202, "{\"ok\":true,\"accepted\":true,\"state\":\"queued\"}");
+    }
+
+    // GET /client/redeploy-status：给 WebGame 的"刷新进度"按钮与兜底轮询用
+    static void ClientRedeployStatus(HttpListenerContext ctx)
+    {
+        Respond(ctx, 200, StatusJson());
+    }
+
+    static string StatusJson()
+    {
+        return "{\"ok\":true,\"state\":\"" + UpState + "\""
+            + ",\"bytes\":" + UpBytes + ",\"total\":" + UpTotal
+            + ",\"percent\":" + UpPercent + ",\"speedBps\":" + UpSpeed
+            + ",\"etaSec\":" + UpEta
+            + ",\"version\":\"" + Escape(UpVersion) + "\""
+            + ",\"error\":\"" + Escape(UpError) + "\""
+            + ",\"startedAt\":" + UpStartedAt + ",\"finishedAt\":" + UpFinishedAt
+            + ",\"sha256\":\"" + Escape(LocalSha()) + "\""
+            + ",\"busy\":" + (CurrentSession.Length > 0 ? "true" : "false") + "}";
+    }
+
+    static void SetProgress(string state, long bytes, long total, string error)
+    {
+        lock (UpdateLock)
+        {
+            UpState = state;
+            UpError = error == null ? "" : error;
+            UpUpdatedTick = Environment.TickCount;
+            if (total > 0)
             {
-                if (targetDir.Length > 0) ClientDirName = targetDir;
-                if (version.Length > 0) Version = version;
-                int files = Redeploy(url, sha, version);
-                Respond(ctx, 200, "{\"ok\":true,\"version\":\"" + Escape(LocalVersion()) + "\",\"files\":" + files + "}");
+                UpBytes = bytes;
+                UpTotal = total;
+                UpPercent = (int)Math.Min(100, bytes * 100 / total);
             }
-            catch (Exception ex)
-            {
-                Respond(ctx, 500, "{\"ok\":false,\"error\":\"" + Escape(ex.Message) + "\"}");
-            }
+            if (state == "done") UpPercent = 100;
         }
     }
 
-    // 真正的更新动作：调用方必须已持有 Gate 且确认无会话在跑
+    static void RunRedeploy(string url, string sha, string version)
+    {
+        try
+        {
+            SetProgress("downloading", 0, 0, "");
+            int files = Redeploy(url, sha, version);
+            lock (UpdateLock) { UpFinishedAt = NowSec(); }
+            SetProgress("done", UpBytes, UpTotal, "");
+            Say("redeploy done: version=" + version + " files=" + files);
+        }
+        catch (Exception ex)
+        {
+            lock (UpdateLock) { UpFinishedAt = NowSec(); }
+            SetProgress("failed", UpBytes, UpTotal, ex.Message);
+            Say("redeploy failed: " + ex.Message);
+        }
+        finally
+        {
+            UpRunning = false;
+        }
+    }
+
+    // 真正的更新动作：调用方必须已确认无会话在跑（UpRunning 由 RunRedeploy 持有）
     static int Redeploy(string url, string sha, string version)
     {
         Directory.CreateDirectory(RuntimeDir);
         string zipPath = Path.Combine(RuntimeDir, "client-download.zip");
+        // 先下到 .part：中断/重启后可从已下载的长度续传，不从头再来
+        string part = zipPath + ".part";
         string stage = Path.Combine(RuntimeDir, "client-stage");
         string backup = ClientDir + ".bak";
 
         Say("redeploy: downloading " + url);
-        var wc = new WebClient();
-        wc.Headers["X-Cloud-Key"] = CloudKey;
-        wc.DownloadFile(url, zipPath);
+        DownloadWithRetry(url, part, 3);
+        if (File.Exists(zipPath)) File.Delete(zipPath);
+        File.Move(part, zipPath);
 
+        SetProgress("verifying", UpTotal, UpTotal, "");
         string got = Sha256File(zipPath);
         if (!string.IsNullOrEmpty(sha) && got != sha.ToLowerInvariant())
             throw new Exception("sha256 mismatch: expected " + sha + ", got " + got);
 
+        SetProgress("extracting", 0, 0, "");
         if (Directory.Exists(stage)) DeleteTree(stage);
         Directory.CreateDirectory(stage);
         ZipFile.ExtractToDirectory(zipPath, stage);
@@ -442,6 +554,169 @@ public static class CloudSessionAgent
         }
     }
 
+    static bool IsHttpUrl(string url)
+    {
+        if (url == null) return false;
+        string u = url.Trim().ToLowerInvariant();
+        return u.StartsWith("http://") || u.StartsWith("https://");
+    }
+
+    static long NowSec()
+    {
+        return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+    }
+
+    /** 下载失败重试；已下载的部分留在 .part，下一次尝试从断点续传。 */
+    static void DownloadWithRetry(string url, string part, int attempts)
+    {
+        Exception last = null;
+        for (int i = 1; i <= attempts; i++)
+        {
+            try { DownloadFile(url, part); return; }
+            catch (Exception ex)
+            {
+                last = ex;
+                Say("download attempt " + i + "/" + attempts + " failed: " + ex.Message);
+                if (i < attempts) Thread.Sleep(2000 * i);
+            }
+        }
+        throw new Exception("下载失败（已重试 " + attempts + " 次）：" + (last == null ? "" : last.Message));
+    }
+
+    /**
+     * 流式下载 + Range 断点续传。
+     *
+     * <p>为什么不继续用 WebClient.DownloadFile：它没有进度回调、没有超时、
+     * 也不能续传；209MB 的包在慢链路上断一次就要从头再来。</p>
+     */
+    static void DownloadFile(string url, string part)
+    {
+        long existing = 0;
+        try { if (File.Exists(part)) existing = new FileInfo(part).Length; } catch (Exception) { }
+
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "GET";
+        req.Timeout = 30000;
+        req.ReadWriteTimeout = 60000;
+        req.AllowAutoRedirect = true;
+        req.UserAgent = "cloud-session-agent/1.0";
+        req.Headers["X-Cloud-Key"] = CloudKey;
+        if (existing > 0) req.AddRange(existing);
+
+        long total = 0;
+        long done = existing;
+        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+        {
+            bool resumed = resp.StatusCode == HttpStatusCode.PartialContent;
+            long remaining = resp.ContentLength;
+            if (remaining < 0) remaining = 0;
+            total = resumed ? existing + remaining : remaining;
+            if (!resumed) { existing = 0; done = 0; }
+            SetProgress("downloading", done, total, "");
+
+            using (FileStream fs = new FileStream(part, resumed ? FileMode.Append : FileMode.Create, FileAccess.Write))
+            {
+                using (Stream st = resp.GetResponseStream())
+                {
+                    byte[] buf = new byte[81920];
+                    long lastTick = Environment.TickCount;
+                    long lastBytes = done;
+                    int n;
+                    while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        done += n;
+                        long now = Environment.TickCount;
+                        if (now - lastTick >= 500)
+                        {
+                            long speed = (long)((done - lastBytes) * 1000.0 / Math.Max(1L, now - lastTick));
+                            int eta = 0;
+                            if (speed > 0 && total > done) eta = (int)((total - done) / speed);
+                            lock (UpdateLock)
+                            {
+                                UpState = "downloading";
+                                UpBytes = done;
+                                UpTotal = total;
+                                UpPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 0;
+                                UpSpeed = speed;
+                                UpEta = eta;
+                                UpUpdatedTick = now;
+                            }
+                            lastTick = now;
+                            lastBytes = done;
+                        }
+                    }
+                    lock (UpdateLock) { UpBytes = done; }
+                }
+            }
+        }
+    }
+
+    static string McUrl()
+    {
+        if (McBase.Length > 0) return McBase;
+        return "http://" + ServerHost + ":" + ServerPort;
+    }
+
+    /** 把当前状态推给 WebGame，并从响应里取最新的推送间隔（配置永远以服务器为准）。 */
+    static void PushProgress()
+    {
+        string json = "{\"clientId\":\"" + Escape(ProgressClientId) + "\""
+            + ",\"state\":\"" + UpState + "\""
+            + ",\"bytes\":" + UpBytes + ",\"total\":" + UpTotal
+            + ",\"percent\":" + UpPercent + ",\"speedBps\":" + UpSpeed
+            + ",\"etaSec\":" + UpEta
+            + ",\"version\":\"" + Escape(UpVersion) + "\""
+            + ",\"error\":\"" + Escape(UpError) + "\""
+            + ",\"sha256\":\"" + Escape(LocalSha()) + "\"}";
+        try
+        {
+            WebClient wc = new WebClient();
+            wc.Headers["Content-Type"] = "application/json";
+            wc.Headers["X-Cloud-Key"] = CloudKey;
+            wc.Encoding = Encoding.UTF8;
+            string resp = wc.UploadString(McUrl() + "/api/plugins/WebGame/cloud/client-progress", "POST", json);
+            string iv = Field(resp, "progressIntervalSec");
+            if (iv.Length > 0)
+            {
+                int v;
+                if (int.TryParse(iv, out v) && v >= 1 && v <= 300) ProgressIntervalSec = v;
+            }
+            string idle = Field(resp, "idleReportIntervalSec");
+            if (idle.Length > 0)
+            {
+                int v2;
+                if (int.TryParse(idle, out v2) && v2 >= 5 && v2 <= 3600) IdleIntervalSec = v2;
+            }
+        }
+        catch (Exception ex)
+        {
+            Say("progress push failed: " + ex.Message);
+        }
+    }
+
+    /** 独立线程：更新期间按服务器下发的间隔推，空闲时低频推（顺便刷新配置）。 */
+    static void ProgressLoop()
+    {
+        while (true)
+        {
+            try
+            {
+                Thread.Sleep(1000);
+                long now = Environment.TickCount;
+                string st = UpState;
+                bool active = UpRunning
+                    || (st != "idle" && st != "done" && st != "failed")
+                    || ((st == "done" || st == "failed") && (now - UpUpdatedTick) < 30000);
+                int interval = active ? Math.Max(1, ProgressIntervalSec) : Math.Max(5, IdleIntervalSec);
+                if (LastPushTick != 0 && (now - LastPushTick) < interval * 1000) continue;
+                LastPushTick = now;
+                PushProgress();
+            }
+            catch (Exception) { }
+        }
+    }
+
     static void Prepare(HttpListenerContext ctx)
     {
         string body = Body(ctx.Request);
@@ -463,8 +738,9 @@ public static class CloudSessionAgent
         {
             if (CurrentSession.Length > 0)
             { Respond(ctx, 409, "{\"ok\":false,\"error\":\"busy\",\"session\":\"" + CurrentSession + "\"}"); return; }
-
-            // 版本比对：只有 WebGame 明确报出"和我期望的不一样"时才动文件
+            // 包正在下载/解包：此时换目录会把正在启动的客户端拽掉，必须先等更新结束
+            if (UpRunning)
+            { Respond(ctx, 409, "{\"ok\":false,\"error\":\"updating\",\"state\":\"" + UpState + "\"}"); return; }
             if (!dry && pkgTarget.Length > 0) ClientDirName = pkgTarget;
             string localVersion = LocalVersion();
             string localSha = LocalSha();
@@ -472,23 +748,17 @@ public static class CloudSessionAgent
             bool shaMismatch = pkgSha.Length > 0 && pkgSha.ToLowerInvariant() != localSha;
             if (!dry && (versionMismatch || shaMismatch))
             {
+                // 不在 prepare 里同步下 200MB：prepare 只有两分钟窗口，慢链路必然超时。
+                // 交给 /client/redeploy 的后台线程，这里只回"需要更新"。
                 if (pkgUrl.Length == 0)
                 {
                     Respond(ctx, 500, "{\"ok\":false,\"error\":\"client version mismatch (want " + Escape(wantVersion)
                         + ", have " + Escape(localVersion) + ") and no package url\"}");
                     return;
                 }
-                try
-                {
-                    if (pkgTarget.Length > 0) ClientDirName = pkgTarget;
-                    Redeploy(pkgUrl, pkgSha, wantVersion.Length > 0 ? wantVersion : Version);
-                    localVersion = LocalVersion();
-                }
-                catch (Exception ex)
-                {
-                    Respond(ctx, 500, "{\"ok\":false,\"error\":\"client redeploy failed: " + Escape(ex.Message) + "\"}");
-                    return;
-                }
+                Respond(ctx, 409, "{\"ok\":false,\"error\":\"client outdated\",\"needRedeploy\":true"
+                    + ",\"expected\":\"" + Escape(wantVersion) + "\",\"have\":\"" + Escape(localVersion) + "\"}");
+                return;
             }
 
             string clientDir = ClientDir;
@@ -508,7 +778,7 @@ public static class CloudSessionAgent
                 Directory.CreateDirectory(sessionDir);
                 CopyTree(Path.Combine(clientDir, "mods"), Path.Combine(sessionDir, "mods"));
                 File.WriteAllText(Path.Combine(sessionDir, "options.txt"),
-                    "version:1.12.2\r\nfullscreen:true\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\n", new UTF8Encoding(false));
+                    "version:" + Version + "\r\nfullscreen:true\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\nonboardAccessibility:false\r\n", new UTF8Encoding(false));
                 // log4j 永远写 cwd（=客户端目录），每会话清一次，避免跨会话串日志
                 var logDir = Path.Combine(clientDir, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
@@ -519,7 +789,7 @@ public static class CloudSessionAgent
                     + "  \"client_dir\": \"clients/" + ClientDirName + "\",\r\n"
                     + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
                     + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": 8, \"heap_mb\": 2048},\r\n"
-                    + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
+                    + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + ServerPort + "\", \"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
                     + "  \"display\": {\"model\": \"exclusive\"},\r\n"
                     + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
                     + "}\r\n";
