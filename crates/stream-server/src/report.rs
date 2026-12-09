@@ -15,9 +15,23 @@
 //!
 //! 只支持 `http://`：Minecraft 那侧的 SOYS 网关默认就是明文 HTTP（25574），
 //! `https://` 在这里会直接报"不支持的 scheme"，而不是悄悄降级成明文。
+//!
+//! # P2：不再由本机"推"，改由服务端"拉"
+//!
+//! 上面那条限制在 1.20.1 环境里是硬阻塞（那侧强制 HTTPS → 426 → 服务端永远
+//! 学不到 report_base → ERP 下发失败）。给上报单独加一套 TLS 栈，等于把
+//! SNI/IP-SAN/根证书/企业 MITM/时间漂移这些坑搬进每一台云机，而服务器侧的
+//! TLS（含按设备证书 pin）本来就是做好的。
+//!
+//! 所以：本机把这份"报到"写进本地 outbox（`state/report-outbox.json` +
+//! `.rev`），由服务端在既有心跳探针里
+//! `GET /api/v1/report/outbox` 取走。云机出站零 TLS 依赖，`report_base` 也不再
+//! 需要"被客户端学到"；`http://` 的旧推送路径保留（双路并存），地址是
+//! `https://` 时只写 outbox、不尝试推送。
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -31,6 +45,56 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRIES: usize = 3;
 /// 两次尝试之间的间隔。
 const BACKOFF: Duration = Duration::from_secs(2);
+
+/// outbox 落盘：body 与 rev 分两个文件存（格式自写，读回来不依赖 JSON 解析）。
+const OUTBOX_BODY_FILE: &str = "state/report-outbox.json";
+const OUTBOX_REV_FILE: &str = "state/report-outbox.rev";
+
+struct Outbox {
+    rev: u64,
+    body: String,
+}
+
+static OUTBOX: OnceLock<Mutex<Outbox>> = OnceLock::new();
+
+fn outbox() -> &'static Mutex<Outbox> {
+    OUTBOX.get_or_init(|| Mutex::new(load_outbox()))
+}
+
+fn load_outbox() -> Outbox {
+    let rev = std::fs::read_to_string(OUTBOX_REV_FILE)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let body = std::fs::read_to_string(OUTBOX_BODY_FILE).unwrap_or_default();
+    Outbox { rev, body }
+}
+
+/// 把本次报到写进 outbox，返回新的 rev（单调递增，重启不倒退）。
+pub fn publish(body: String) -> u64 {
+    let mut guard = outbox().lock().unwrap_or_else(|e| e.into_inner());
+    guard.rev = guard.rev.saturating_add(1);
+    guard.body = body;
+    if let Some(dir) = std::path::Path::new(OUTBOX_BODY_FILE).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(OUTBOX_BODY_FILE, &guard.body);
+    let _ = std::fs::write(OUTBOX_REV_FILE, guard.rev.to_string());
+    guard.rev
+}
+
+/// `GET /api/v1/report/outbox` 的响应体：`{"rev":N,"report":{...}}`。
+///
+/// 没写过报到时 `report` 为 `null`，服务端据此跳过（不把空对象当有效上报）。
+pub fn outbox_json() -> String {
+    let guard = outbox().lock().unwrap_or_else(|e| e.into_inner());
+    let report = if guard.body.is_empty() {
+        "null".to_owned()
+    } else {
+        guard.body.clone()
+    };
+    format!("{{\"rev\":{},\"report\":{}}}", guard.rev, report)
+}
 
 /// 起一个后台线程做启动上报。任何失败都只写日志，不影响推流。
 pub fn spawn(cfg: &Config) {
@@ -147,6 +211,16 @@ fn run(
         cert_pem,
     })
     .unwrap_or_else(|_| "{}".to_owned());
+
+    // 先落 outbox：无论推送成败，这份报到都可被服务端主动取走（P2 主路径）。
+    let rev = publish(body.clone());
+    if !url.starts_with("http://") {
+        log::info!(
+            "启动报到已写入本机 outbox（rev {rev}）：上报地址不是 http://（{url}），\
+             本端不主动推送，等待服务端 GET /api/v1/report/outbox 取走。"
+        );
+        return;
+    }
 
     for attempt in 1..=RETRIES {
         match post_json(url, key, &body) {

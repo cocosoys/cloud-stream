@@ -81,3 +81,9 @@ __pycache__/
 /temp/*.log
 # ---- 本机部署/排障临时目录（含自签证书与私钥，绝不入库）----
 /temp/
+
+# ---- 本机构建/部署日志与临时 exe（本轮新增的现场物）----
+/target-*.log
+/tools/*.exe.new
+/tools/*.exe.build
+/tools/agent-v*.exe

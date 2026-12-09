@@ -778,7 +778,7 @@ public static class CloudSessionAgent
                 Directory.CreateDirectory(sessionDir);
                 CopyTree(Path.Combine(clientDir, "mods"), Path.Combine(sessionDir, "mods"));
                 File.WriteAllText(Path.Combine(sessionDir, "options.txt"),
-                    "version:" + Version + "\r\nfullscreen:true\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\nonboardAccessibility:false\r\n", new UTF8Encoding(false));
+                    "version:" + Version + "\r\nfullscreen:false\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\nonboardAccessibility:false\r\noverrideWidth:1920\r\noverrideHeight:1080\r\n", new UTF8Encoding(false));
                 // log4j 永远写 cwd（=客户端目录），每会话清一次，避免跨会话串日志
                 var logDir = Path.Combine(clientDir, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
@@ -790,7 +790,7 @@ public static class CloudSessionAgent
                     + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
                     + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": 8, \"heap_mb\": 2048},\r\n"
                     + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + ServerPort + "\", \"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
-                    + "  \"display\": {\"model\": \"exclusive\"},\r\n"
+                    + "  \"display\": {\"model\": \"windowed\"},\r\n"
                     + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
                     + "}\r\n";
                 File.WriteAllText(Path.Combine(GamesRoot, "instances", InstanceId + ".json"), instanceJson, new UTF8Encoding(false));

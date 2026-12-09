@@ -103,6 +103,8 @@ fn surface_of(route: &Route) -> EventKind {
         // 多一处"忘了配"，而这里分权的收益是零 —— 想知道版本的人本来就能从
         // 健康报告里读到同一件事。
         Route::Version => Endpoint::Health,
+        // P2: 待服务端取走的报到数据；只读观测面，与 Version/Health 同类。
+        Route::ReportOutbox => Endpoint::Health,
         Route::Static(_) => Endpoint::Static,
         // #106: 媒体 socket 与信令同一个端点面 —— 两者都是"给我一路画面"的升级
         // 路径，区别只在线上格式。给它单开一类，就得到策略表里再加一处"忘了配"
@@ -566,6 +568,23 @@ where
             return Ok(());
         }
 
+        // P2: 服务端主动来取报到（云机不再出站 POST，绕开强制 HTTPS 的 426）。
+        // 与 Version 一样 no-store：取到的必须是此刻这一份，缓存等于让服务端
+        // 永远看不到新机器。
+        crate::http::Route::ReportOutbox => {
+            let body = crate::report::outbox_json();
+            crate::http::write_http_with(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                &[("Cache-Control", "no-store")],
+            )
+            .await?;
+            return Ok(());
+        }
+
         // 版本与构建指纹。刻意**不带 ETag、明确 no-store**：更新器问"现在跑的
         // 是哪一版"时，答案必须是此刻这一份。缓存住它，等于让它对着一个已经
         // 被替换掉的版本判断要不要升级 —— 而这类错误只会表现为"更新器一直说
@@ -951,9 +970,36 @@ where
 pub async fn serve(cfg: Arc<Config>) -> Result<()> {
     let acceptor = build_tls_acceptor(&cfg)?;
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&addr)
-        .await
-        .map_err(|err| anyhow!("bind {addr} failed: {err}"))?;
+    // 绑定失败必须落到 `logs\watchdog.log`，否则现场查不成：这个 exe 是 GUI 子
+    // 系统（`windows_subsystem = "windows"`），`main` 返回的 Err 只会进 stderr，
+    // 而计划任务拉起的进程根本没有 stderr —— 现象就变成"服务一分钟重启一次，
+    // 日志里每轮都写着 PREFLIGHT listening，却找不到半句原因"。
+    //
+    // 2026-12-09 真实踩过一次：8081 被一个**已经退出**的进程留下的监听项占着
+    // （`netstat` 显示 PID 880，`tasklist /FI "PID eq 880"` 说没有这个进程），
+    // TCP 能三次握手但没人 accept，于是探测进程的 `connect` 成功、报了
+    // `PREFLIGHT listening`，而正式服务每次 bind 都失败并静默退出，形成 60 秒
+    // 一轮的死循环。那次的日志里一行 bind 错误都没有，是靠重启整机才恢复的。
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            if let Some(root) = crate::run::root() {
+                crate::run::note(
+                    &root,
+                    &format!(
+                        "BIND 失败 {addr}：{err} —— 端口可能已被占用，先跑 \
+                         `netstat -ano | findstr :{}` 看占用者 PID；\
+                         若该 PID 用 `tasklist /FI \"PID eq <PID>\"` 查不到，就是进程已死、\
+                         socket 表还没释放的残留监听，只有重启本机才会清掉。\
+                         此时上一行若有 PREFLIGHT listening，那是探测进程连上了一个\
+                         并非本服务在听的端口，不代表服务正常。",
+                        cfg.port
+                    ),
+                );
+            }
+            return Err(anyhow!("bind {addr} failed: {err}"));
+        }
+    };
 
     if acceptor.is_some() {
         log::info!("listening on https://{addr} (TLS rustls 1.2/1.3)");

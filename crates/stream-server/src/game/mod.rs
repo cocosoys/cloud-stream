@@ -1134,7 +1134,14 @@ impl InstanceSpec {
                     .unwrap_or_default(),
             )
             .set("resolution_width", size.0.to_string())
-            .set("resolution_height", size.1.to_string());
+            .set("resolution_height", size.1.to_string())
+            // 1.20 起版本 json 的 arguments.game 里多了 `--clientId ${clientid}` 与
+            // `--xuid ${auth_xuid}`：这两个名字是 Mojang 后来加的，旧版本 json 里没有，
+            // 但 1.20.1 的模板一定会展开它们。缺了就直接"占位符没有对应的值"启动失败
+            // （2026-12-09 在 1.20.1 上实测撞到）。离线模式不校验身份，给一个格式合法
+            // 的固定 UUID 即可；xuid 微软账号字段，离线给 "0"。
+            .set("clientid", "00000000-0000-0000-0000-00000000c1d0")
+            .set("auth_xuid", "0");
 
         let mut jvm: Vec<ArgToken> = vec![
             ArgToken::builtin(format!("-Xmx{}M", self.java.heap_mb)),

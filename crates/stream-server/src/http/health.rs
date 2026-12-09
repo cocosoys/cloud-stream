@@ -555,6 +555,15 @@ fn build_at(
 
     // #101: every live connection, oldest first. `count > 1` is the normal
     // multi-viewer state now, not a fault.
+    //
+    // 口径（2026-12-09 核实，日后别再误读）：`clients` 是**当前连着的串流会话
+    // 数** —— 一个浏览器页签算一条（viewer / controller 都算），断开即减。它
+    // **不是**：
+    //   * Minecraft 在线玩家数：玩家进了游戏但没开串流页面时这里是 0，而两个
+    //     页签看同一台机器时是 2。要在线人数请看游戏服（`processes.game` 只
+    //     说明 JVM 在不在跑，同样不是人数）；
+    //   * 云机上装了几个客户端：那看 `games\clients` 目录，与这里无关。
+    // 没人看时 `count = 0` 是正常态（对应 `verdict = idle`），不是异常。
     let clients = json!({
         "count": sessions.len(),
         "items": sessions
@@ -695,6 +704,20 @@ fn build_at(
         },
         "clients": clients,
         "pipelines": programs,
+        // #126: 云机上的落地位置。管理员遇到"包太大、网关联路搬不动"时，要把
+        // 客户端手动拷进云机，就必须知道确切目录 —— 这个路径只有云机自己知道
+        // （`game_root` 可能是绝对路径、相对 exe、或默认 exe 旁边的 games\），
+        // ERP 侧不许猜。解析不出来就报 error，不编假路径：错的位置比没有更坏。
+        "paths": match crate::game::Paths::resolve(cfg) {
+            Ok(p) => json!({
+                "game_root": p.root.to_string_lossy(),
+                "clients": p.clients().to_string_lossy(),
+                "instances": p.instances().to_string_lossy(),
+                "saves": p.saves().to_string_lossy(),
+                "runtime": p.runtime().to_string_lossy(),
+            }),
+            Err(e) => json!({ "error": e }),
+        },
     });
 
     (verdict.healthy(), payload)

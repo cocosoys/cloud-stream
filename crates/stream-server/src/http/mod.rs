@@ -166,6 +166,12 @@ pub enum Route {
     /// 准备的（几个 KB，含进程表），而更新器每次轮询只需要四个字段。让它去
     /// 解析一份随时会加字段的大报告，等于给未来的字段改名判了自己的死刑。
     Version,
+    /// `GET /api/v1/report/outbox` —— 本机待服务端取走的「报到」数据（P2）。
+    ///
+    /// 方向反转：云机不再往服务器 POST（那样在强制 HTTPS 的 1.20.1 环境里直接
+    /// 426），而是把报到写进本地 outbox，服务端在自己那一侧的心跳探针里取走。
+    /// 与 `Version` 同属只读观测面，映射到 `Endpoint::Health`。
+    ReportOutbox,
     /// #93: `POST /api/v1/control/<action>` — the small write surface. The
     /// action is kept as a raw string here and matched against a whitelist in
     /// the handler, so a typo yields 404 instead of a silent no-op.
@@ -218,6 +224,9 @@ pub fn classify(path: &str, _app_name: &str) -> Route {
         ["api", "v1", "health"] => Route::Health,
         ["api", "v1", "manifest"] => Route::Manifest,
         ["api", "v1", "version"] => Route::Version,
+        // P2: 服务端主动拉取的报到数据（方向反转，见 `report.rs` 顶部说明）。
+        ["api", "v1", "report", "outbox"] => Route::ReportOutbox,
+        ["api", "v1", "report", "outbox", ""] => Route::ReportOutbox,
         ["api", "v1", "control", rest @ ..] => Route::Control {
             action: rest.join("/"),
         },

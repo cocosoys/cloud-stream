@@ -511,13 +511,88 @@ fn backend_preference() -> Option<String> {
 
 /// Capture thread body: open the display, then block in `frame()`, publish the
 /// newest pixels, wait for the beat to consume, repeat.
+///
+/// Windows 专属分支。这一段是 12/2 (`ef096a3`) 的跨平台实现原样搬回：
+/// 12/7 合入 Linux 线时，`5d1076d` 把它换成了 framebuffer/scrap 两条腿，
+/// 而 `run_scrap` 只定义在 `#[cfg(not(windows))]` 下，于是 Windows 目标
+/// 在 `E0425` 上编不过。按 cfg 拆成两份，Windows 行为与 12/2 的 exe 一致。
+#[cfg(windows)]
 fn run(shared: Arc<Shared>, display: u32) {
-    #[cfg(not(windows))]
-    {
-        let pref = backend_preference();
-        if pref.as_deref() != Some("scrap") && run_framebuffer(shared.clone(), display) {
+    let mut source = match CaptureSource::open_at(display) {
+        Ok(source) => source,
+        Err(err) => {
+            log::warn!("capture thread: open failed: {err:#}");
+            shared.fail_open(format!("{err:#}"));
             return;
         }
+    };
+    shared.mark_ready(source.width, source.height, source.is_gdi());
+    log::info!("capture worker started (poll {CAPTURE_POLL:?})");
+
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if shared.gdi_request.swap(false, Ordering::Relaxed) {
+            let gdi = source.set_gdi();
+            shared.is_gdi.store(gdi, Ordering::Relaxed);
+            log::info!("capture worker switched backend: gdi={gdi}");
+        }
+        // Hold off while the beat loop still owes us a recovery decision; polling
+        // a broken duplication object would only queue more errors.
+        if shared.has_pending_error() {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        match source.frame(CAPTURE_POLL) {
+            Ok(frame) => {
+                let (w, h, data) = match &frame {
+                    Frame::PixelBuffer(pb) => (pb.width() as u32, pb.height() as u32, pb.data()),
+                    _ => continue,
+                };
+                let need = w as usize * h as usize * 4;
+                if need == 0 || data.len() < need {
+                    continue;
+                }
+                let mut buf = shared.lock().spare.take().unwrap_or_default();
+                buf.resize(need, 0);
+                buf.copy_from_slice(&data[..need]);
+                // End the capturer borrow before touching the mailbox again.
+                drop(frame);
+                shared.publish(w, h, buf);
+                // One outstanding frame at a time: wait for the beat to consume.
+                let mut mb = shared.lock();
+                while mb.frame.is_some()
+                    && !shared.stop.load(Ordering::Relaxed)
+                    && mb.error.is_none()
+                {
+                    let (guard, _) = shared
+                        .consumed
+                        .wait_timeout(mb, CAPTURE_POLL)
+                        .unwrap_or_else(|p| p.into_inner());
+                    mb = guard;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                // Publish once; the beat loop decides rebuild vs GDI fallback.
+                let mut mb = shared.lock();
+                if mb.error.is_none() {
+                    mb.error = Some((e.kind(), format!("{e}")));
+                }
+            }
+        }
+    }
+    log::info!("capture worker stopped");
+}
+
+/// Linux：先试 SELKIES-FRAMEBUFFER（零拷贝 tile），不行退回 scrap。
+#[cfg(not(windows))]
+fn run(shared: Arc<Shared>, display: u32) {
+    let pref = backend_preference();
+    if pref.as_deref() != Some("scrap") && run_framebuffer(shared.clone(), display) {
+        return;
     }
     run_scrap(shared, display);
 }

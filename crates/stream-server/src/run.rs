@@ -373,7 +373,14 @@ pub fn expand_if_requested(argv: Vec<String>) -> Vec<String> {
 
     match build(&argv[pos + 1..]) {
         Ok(mut expanded) => {
-            note(&dir, &format!("启动：{}", dir.display()));
+            // 带上 pid：`watchdog.log` 的用途是"服务没起来时查现场"，而现场最常见
+            // 的动作是 `netstat -ano` 看端口占用者 —— 没有本进程 pid 就没法一眼
+            // 分辨"占用者是不是我上一轮的尸体"（2026-12-09 的幽灵监听就是这么
+            // 耽误掉的：端口写着 PID 880，而日志里说不出自己是几号）。
+            note(
+                &dir,
+                &format!("启动：{}（pid {}）", dir.display(), std::process::id()),
+            );
             // 探测要在服务开始绑端口之前就位，否则它可能错过最早的几次成功
             // 连接判断（虽然 30 秒窗口足够长，但顺序反了就没道理）。
             spawn_probe(&dir, &expanded);
