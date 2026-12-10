@@ -200,6 +200,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+/// Windows：监听 socket 默认带 `HANDLE_FLAG_INHERIT`，而游戏托管起的
+/// `javaw.exe` 是子进程 —— 它会把 8081 的监听句柄一起继承走。
+///
+/// 现场表现：更新脚本杀掉 stream-server 之后，`netstat` 里还留着一条
+/// `LISTENING 8081`（PID 已不存在），新进程每次 bind 都是 10048；
+/// 只有把那个 javaw 也关掉（或重启整机）监听才会消失。这属于"服务更新一次就
+/// 死一次"的运维级缺陷，所以在 bind 成功后立刻清掉继承标志：监听句柄只属于
+/// 本进程，子进程继承不到。
+#[cfg(windows)]
+fn release_socket_inheritance(listener: &tokio::net::TcpListener) {
+    use std::os::windows::io::AsRawSocket;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(hobject: *mut core::ffi::c_void, dwmask: u32, dwflags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    // 0 是失败。失败不该拖垮服务（端口已经绑上了），但必须留痕：
+    // 下次再遇到僵尸监听，日志里能直接看到"这台机器没清掉继承"。
+    let raw = listener.as_raw_socket() as usize as *mut core::ffi::c_void;
+    let rc = unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0) };
+    if rc == 0 {
+        log::warn!(
+            "http: 未能清除 8081 监听句柄的继承标志 —— 更新并杀掉本进程后，\
+             游戏子进程可能继续占着端口"
+        );
+    }
+}
+
 /// Build the rustls acceptor when both certificate and key paths are supplied;
 /// `None` keeps the plain HTTP stage1 fallback. Self-signed PEM chains are
 /// expected on the LAN deploy; client auth is disabled.
@@ -1000,6 +1030,9 @@ pub async fn serve(cfg: Arc<Config>) -> Result<()> {
             return Err(anyhow!("bind {addr} failed: {err}"));
         }
     };
+
+    #[cfg(windows)]
+    release_socket_inheritance(&listener);
 
     if acceptor.is_some() {
         log::info!("listening on https://{addr} (TLS rustls 1.2/1.3)");

@@ -1365,11 +1365,20 @@ impl InstanceSpec {
                     seen_full = true;
                 }
                 "overrideWidth" => {
-                    out.push(format!("overrideWidth:{}", size.0));
+                    // 真全屏时 override* 完全不参与：窗口由 MC 自己按桌面尺寸开，这两行写了也
+                    // 不生效。所以**真全屏一律删掉**，而不是"原样保留"——留一份"看起来会生效、
+                    // 实际不生效"的尺寸，只会让后来人对着假参数排查（1.12.2 的 LWJGL2 更糟：
+                    // 它会把这两个值当客户区再叠边框，填满 1920×1080 反而越界成 1936×1100，
+                    // 那正是标题栏与任务栏露出来的来由）。窗口化才写 target_size。
+                    if !full {
+                        out.push(format!("overrideWidth:{}", size.0));
+                    }
                     seen_w = true;
                 }
                 "overrideHeight" => {
-                    out.push(format!("overrideHeight:{}", size.1));
+                    if !full {
+                        out.push(format!("overrideHeight:{}", size.1));
+                    }
                     seen_h = true;
                 }
                 _ => out.push(line.to_owned()),
@@ -1379,16 +1388,77 @@ impl InstanceSpec {
         if !seen_full {
             out.push(format!("fullscreen:{full}"));
         }
-        if !seen_w {
+        // override* 只在窗口化下才有意义：真全屏补这两行会把「跟随分辨率」变成固定尺寸。
+        if !seen_w && !full {
             out.push(format!("overrideWidth:{}", size.0));
         }
-        if !seen_h {
+        if !seen_h && !full {
             out.push(format!("overrideHeight:{}", size.1));
         }
 
         let mut body = out.join("\r\n");
         body.push_str("\r\n");
         std::fs::write(&opt, body).map_err(|e| format!("写 options.txt 失败 {}：{e}", opt.display()))
+    }
+
+    /// 按「云机画质」档位改本会话的 `options.txt`（Windows 内部控制端点的落点）。
+    ///
+    /// 与 [`Self::write_options`] 同一套纪律：**只按行改受管的键**，别的设置
+    /// （键位、音量、资源包）原样留着；`options.txt` 不存在时**这次可以新建**
+    /// —— 新建的是"只含档位键"的最小文件，MC 启动时缺的键自己按默认补，
+    /// 比拒绝切档（运维只能看着 FPS 个位数）要好。
+    ///
+    /// 档位数值与 `res/presets/mc-quality.py` 一致，两条实现不能各说各话。
+    pub fn apply_quality_tier(&self, paths: &Paths, tier: &str) -> Result<String, String> {
+        let (rd, fancy, ao, mip) = match tier.trim() {
+            "high" => ("4", "true", "true", "4"),
+            "balanced" => ("4", "false", "false", "0"),
+            "turbo" => ("3", "false", "false", "0"),
+            other => return Err(format!("unknown quality tier: {other}")),
+        };
+        let saves = self.saves_path(paths);
+        std::fs::create_dir_all(&saves)
+            .map_err(|e| format!("建存档目录失败 {}：{e}", saves.display()))?;
+        let opt = saves.join("options.txt");
+        let text = match std::fs::read_to_string(&opt) {
+            Ok(t) => t,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("读 options.txt 失败 {}：{err}", opt.display())),
+        };
+
+        let want: [(&str, &str); 5] = [
+            ("renderDistance", rd),
+            ("fancyGraphics", fancy),
+            ("ao", ao),
+            ("mipmapLevels", mip),
+            ("mcQualityTier", tier.trim()),
+        ];
+        let mut out: Vec<String> = Vec::new();
+        let mut seen = [false; 5];
+        for line in text.lines() {
+            if let Some((key, _)) = line.split_once(':') {
+                if let Some(i) = want.iter().position(|(wk, _)| *wk == key) {
+                    out.push(format!("{key}:{}", want[i].1));
+                    seen[i] = true;
+                    continue;
+                }
+            }
+            if !line.trim().is_empty() {
+                out.push(line.to_owned());
+            }
+        }
+        for (i, (key, value)) in want.iter().enumerate() {
+            if !seen[i] {
+                out.push(format!("{key}:{value}"));
+            }
+        }
+        let mut body = out.join("\r\n");
+        body.push_str("\r\n");
+        std::fs::write(&opt, body).map_err(|e| format!("写 options.txt 失败 {}：{e}", opt.display()))?;
+        Ok(format!(
+            "档位 -> {}: renderDistance={rd}, fancyGraphics={fancy}, ao={ao}, mipmapLevels={mip}",
+            tier.trim()
+        ))
     }
 }
 

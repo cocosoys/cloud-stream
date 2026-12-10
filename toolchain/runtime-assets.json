@@ -19,7 +19,7 @@
     { "path": "selkies-web/codecs/libopus-wasm/libopus.generated.js", "sha256": "1F76829582C5BD882C323A5E9427F3E905FBDA22EF328736C07E3A9A155F4250", "minBytes": 300000 },
     { "path": "selkies-web/jsdb/**/*.json", "minCount": 200, "note": "键鼠映射库；缺了不影响开机，但手柄/输入映射会退化" },
     { "path": "tools/agent/cloud-session-agent.exe", "minBytes": 15000 },
-    { "path": "tools/cloud-session-agent.cs", "sha256": "37669666403F38BEE39142B38DDD02AAF062329779FE9DF6B410046A3A13847A", "note": "部署目录里这份源码必须与仓库 tools/cloud-session-agent.cs 完全一致" },
+    { "path": "tools/cloud-session-agent.cs", "sha256": "BC21700DAB0F5C09D0CDC4424D82B51A9F6F78D00D19753FAABC5DA24467C9C2", "note": "部署目录里这份源码必须与仓库 tools/cloud-session-agent.cs 完全一致" },
     { "path": "tools/jdk8/bin/javaw.exe", "minBytes": 1000, "note": "MC 客户端运行用的 JRE；agent 的 --java 可覆盖" },
     { "path": "games", "type": "dir" },
     { "path": "logs", "type": "dir" }
@@ -41,3 +41,4 @@
     }
   ]
 }
+

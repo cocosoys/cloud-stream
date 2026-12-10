@@ -48,6 +48,9 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 const STATE_FILE: &str = "taskbar-hidden.json";
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// 管理员/会话下发要求"无论如何都藏"（`taskbar/always`）。与 `ACTIVE` 是两套来源：
+/// 观看者守卫按 kiosk 决定，这个开关不管 kiosk 怎么写都必须生效。
+static FORCE_HIDE: AtomicBool = AtomicBool::new(false);
 static WATCHDOG: AtomicBool = AtomicBool::new(false);
 static SINCE_UNIX: AtomicU64 = AtomicU64::new(0);
 static TARGETS: AtomicUsize = AtomicUsize::new(0);
@@ -58,6 +61,43 @@ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// 我们亲手藏起来的窗口。恢复只看这张表 —— 见模块文档"只还原自己藏过的"。
 static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// 管理员要求强制藏/放开，语义与 `--taskbar-hide` 独立：
+///
+/// * `always`：不管 kiosk 写的是什么，串流期间一定藏（会话启动前由 agent 调一次）；
+/// * `never`：放开（没有观看者时立刻还原）；
+/// * `auto`：把决定权交回 kiosk，即等价于 `never` + 若有观看者则继续藏。
+///
+/// 返回实际动作说明，供 HTTP 响应回显。
+pub fn force(mode: &str) -> Result<String, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "always" => {
+            let was = FORCE_HIDE.swap(true, Ordering::SeqCst);
+            if !was {
+                SINCE_UNIX.store(now_unix(), Ordering::SeqCst);
+                let out = sweep();
+                log::info!("taskbar: forced hide {}", out.summary());
+                start_watchdog();
+            }
+            Ok(format!("forced=always active={}", ACTIVE.load(Ordering::SeqCst) > 0))
+        }
+        "never" | "auto" => {
+            let was = FORCE_HIDE.swap(false, Ordering::SeqCst);
+            let mut restored = 0;
+            if was && ACTIVE.load(Ordering::SeqCst) == 0 {
+                // 没有观看者守卫在，强制隐藏是我们唯一来源 —— 该把窗口还回去
+                restored = restore_hidden();
+                log::info!("taskbar: forced hide released, restored {restored} window(s)");
+            }
+            Ok(format!("forced=off restored={restored}"))
+        }
+        other => Err(format!("不支持的 taskbar 模式: {other}（可选 auto/always/never）")),
+    }
+}
+
+pub fn forced() -> bool {
+    FORCE_HIDE.load(Ordering::SeqCst)
+}
 
 /// 串流期间的守卫：构造时藏任务栏，最后一个守卫析构时还原。
 pub struct TaskbarHide;
@@ -77,6 +117,12 @@ impl TaskbarHide {
 impl Drop for TaskbarHide {
     fn drop(&mut self) {
         if ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // 管理员还要求强制藏（taskbar/always）时不能还原：那是另一套来源，
+            // 否则最后一个观看者退出会把任务栏放回来，接着下一次会话又闪一下。
+            if FORCE_HIDE.load(Ordering::SeqCst) {
+                log::info!("taskbar: last viewer left but forced hide is on, keep hidden");
+                return;
+            }
             let restored = restore_hidden();
             log::info!("taskbar: restored {restored} window(s) after the last viewer left");
         }
@@ -133,6 +179,8 @@ pub struct Snapshot {
     pub since_unix: u64,
     /// 最近一次失败的原因（找不到任务栏 / 句柄拒绝隐藏）。
     pub error: Option<String>,
+    /// 是否处于"管理员强制藏"（`taskbar/always` 下发过且没被放开）。
+    pub forced: bool,
 }
 
 pub fn snapshot(mode: &'static str, enabled: bool) -> Snapshot {
@@ -148,6 +196,7 @@ pub fn snapshot(mode: &'static str, enabled: bool) -> Snapshot {
         auto_hide: AUTO_HIDE.load(Ordering::SeqCst),
         since_unix: SINCE_UNIX.load(Ordering::SeqCst),
         error: LAST_ERROR.lock().ok().and_then(|e| e.clone()),
+        forced: FORCE_HIDE.load(Ordering::SeqCst),
     }
 }
 
@@ -277,9 +326,10 @@ fn start_watchdog() {
         return;
     }
     thread::spawn(|| {
-        while ACTIVE.load(Ordering::SeqCst) > 0 {
+        // 两个来源任一还在，巡查就得继续：只有守卫没有强制时，最后一个人退出就停。
+        while ACTIVE.load(Ordering::SeqCst) > 0 || FORCE_HIDE.load(Ordering::SeqCst) {
             thread::sleep(WATCH_INTERVAL);
-            if ACTIVE.load(Ordering::SeqCst) == 0 {
+            if ACTIVE.load(Ordering::SeqCst) == 0 && !FORCE_HIDE.load(Ordering::SeqCst) {
                 break;
             }
             let out = sweep();

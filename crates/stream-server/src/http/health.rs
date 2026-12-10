@@ -891,6 +891,13 @@ where
 /// （ERP 90s 一次、页面 10s 一次），每次打一条会把日志淹掉。
 static COVER_CHECKED_PID: AtomicU32 = AtomicU32::new(0);
 
+/// 覆盖自检的容差（像素）。
+///
+/// 给两件事留余量：一是 DPI 缩放让 `GetWindowRect` 与 `EnumDisplaySettings` 差
+/// 一两个像素；二是微软/英伟达的窗口装饰偶尔不是整 16px。32 足够装下这些，
+/// 又远小于"真的没铺满"（那种情况差的是几十到几百像素）。
+const COVER_TOLERANCE: u32 = 32;
+
 /// 游戏窗口铺没铺满桌面 —— **只记日志，不动窗口**。
 ///
 /// 为什么不顺手 `SetWindowPos` 纠正：MC 会把窗口尺寸记进自己的内存状态，退出时
@@ -908,10 +915,44 @@ fn note_cover_gap(status: &crate::game::host::Status) {
     }
     let Some((dw, dh)) = crate::dispatch::display::current() else { return };
     COVER_CHECKED_PID.store(pid, Ordering::Relaxed);
-    if win.width.max(0) as u32 != dw || win.height.max(0) as u32 != dh {
+
+    let (ww, wh) = (win.width.max(0) as u32, win.height.max(0) as u32);
+    let exact = ww == dw && wh == dh;
+
+    // 真全屏下的"窗口比桌面大"是**正常现象，不是缺陷**，别拿它报警。
+    //
+    // 1.12.2 用 LWJGL2，`--width/--height` 指的是**客户区**，系统还要在外层叠
+    // 标题栏与边框（实测 1920×1080 的桌面量出 1936×1100 的窗口矩形）。这一局
+    // 画面其实已经铺满（exclusive 生效、标题栏与任务栏都不见了），只是 GetWindowRect
+    // 报的是含装饰的外框。按"必须相等"判，每次 1.12.2 会话都会刷一条 WARN，
+    // 下一个人查"为什么没铺满"就被它带偏 —— 而真正该报警的是**窗口比桌面小**
+    // （没铺满，露桌面或黑边）。
+    //
+    // 所以：exclusive 允许"大于等于桌面"或"偏差在容差内"；windowed 仍严格比对，
+    // 因为窗口化的尺寸是 ERP 自己填的，对不上就是参数没生效。
+    let exclusive = status.display_model.eq_ignore_ascii_case("exclusive");
+    let oversize = ww >= dw && wh >= dh;
+    let within_tolerance =
+        ww.abs_diff(dw) <= COVER_TOLERANCE && wh.abs_diff(dh) <= COVER_TOLERANCE;
+
+    if exact {
+        log::info!(
+            "game: 窗口铺满桌面 {dw}x{dh} model={} class={}",
+            status.display_model,
+            win.class
+        );
+    } else if exclusive && (oversize || within_tolerance) {
+        // 只记一条 debug：这是常态，进 INFO 会把日志刷成噪点。
+        log::debug!(
+            "game: exclusive 窗口外框 {ww}x{wh} 与桌面 {dw}x{dh} 不等（LWJGL2 的尺寸是客户区，装饰在外），按已铺满处理 model={} class={}",
+            status.display_model,
+            win.class
+        );
+    } else {
         log::warn!(
             "game: 窗口没有铺满桌面 —— window={}x{}@{},{} desktop={}x{} model={} \
-             （只记录不改窗口；exclusive 下两者应相等，不等说明这一局不是启动即全屏）",
+             （只记录不改窗口；exclusive 下窗口小于桌面说明这一局不是启动即全屏，\
+             windowed 下说明 ERP 填的尺寸没生效）",
             win.width,
             win.height,
             win.x,
@@ -919,12 +960,6 @@ fn note_cover_gap(status: &crate::game::host::Status) {
             dw,
             dh,
             status.display_model
-        );
-    } else {
-        log::info!(
-            "game: 窗口铺满桌面 {dw}x{dh} model={} class={}",
-            status.display_model,
-            win.class
         );
     }
 }
@@ -1095,6 +1130,28 @@ pub async fn handle_control<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // 任务栏强制开关：由云机 agent 在每次会话启动**之前**调一次，让"藏不藏"听
+    // ERP 下发的显示参数，而不是只看本机 kiosk 配置。没有这道口子，真全屏之后
+    // 任务栏（`WS_EX_TOPMOST`）仍会压在画面最下面一条 —— 那不是游戏没全屏。
+    if action.starts_with("taskbar/") {
+        let mode = action.trim_start_matches("taskbar/");
+        return match crate::platform::taskbar::force(mode) {
+            Ok(detail) => json_reply(stream, 200, "OK", json!({
+                "ok": true,
+                "action": action,
+                "detail": detail,
+            }))
+            .await,
+            // 400 而不是 404：模式拼错是我们自己的问题，不是"这个部署不支持该能力"。
+            // Linux 侧会在这里返回"没有 Explorer 任务栏可藏"，这也比假装成功好。
+            Err(err) => json_reply(stream, 400, "Bad Request", json!({
+                "ok": false,
+                "action": action,
+                "error": err,
+            }))
+            .await,
+        };
+    }
     // 输入锁定：三个动作，全都走同一个"能力未启用就 404"的规则。
     //
     // 这里的 404 不是偷懒 —— 一个没装钩子、没写策略的服务答 200 说"已锁定"，
@@ -1131,7 +1188,34 @@ where
             .await;
         };
         return match action {
-            "game/start" => match host.start(cfg).await {
+            "game/start" => {
+                // 起游戏之前先把被控机桌面切到「本次会话的目标尺寸」。
+                //
+                // 为什么必须在这里做：桌面分辨率与编码帧尺寸不一致时，帧里会出现
+                // 黑边（实测 1024×768 的 VMware 桌面塞进 1920×1080 的帧，上下各留
+                // 约 50px），而 MC 的真全屏窗口也只能开到桌面当前模式 —— 两边对齐
+                // 之后，全屏画面才真正 1:1 铺满。切不动就只记日志：起不来游戏才是
+                // 更严重的事，分辨率不完美不是阻断理由。
+                let (tw, th) = host.target_size_for_session(cfg);
+                let need = match crate::dispatch::display::current() {
+                    Some((w, h)) => (w, h) != (tw, th),
+                    None => true,
+                };
+                if need {
+                    match tokio::task::spawn_blocking(move || crate::dispatch::display::apply(tw, th))
+                        .await
+                    {
+                        Ok(Ok(a)) => log::info!(
+                            "game/start 前把桌面切到 {}x{} -> {}x{}（strategy={} exact={}）",
+                            tw, th, a.applied.0, a.applied.1, a.strategy, a.exact
+                        ),
+                        Ok(Err(err)) => log::warn!(
+                            "game/start 前切分辨率到 {tw}x{th} 被拒（游戏照常起，画面可能带黑边）：{err}"
+                        ),
+                        Err(join) => log::warn!("game/start 前切分辨率任务失败：{join}"),
+                    }
+                }
+                match host.start(cfg).await {
                 Ok(status) => {
                     // autolock：**游戏起来之后**才锁。
                     //
@@ -1161,6 +1245,7 @@ where
                     }))
                     .await
                 }
+            }
             },
             "game/stop" => match host.stop().await {
                 Ok(status) => {
@@ -1398,9 +1483,93 @@ where
 
     let script = std::env::var("CLOUD_STREAM_QUALITY_SCRIPT")
         .unwrap_or_else(|_| "/home/user/mc-presets/mc-quality.py".to_owned());
-    if !std::path::Path::new(&script).exists() {
-        // 404 而不是 200：没装切档脚本的机器上答"已切换"，运维会去怪
-        // 客户端不认档位，而实际是这个部署根本没这个能力（同 kiosk 的口径）。
+
+    // 两条实现，选哪条看这台机器有什么：
+    // * 有切档脚本（Linux 部署，档位随发行版维护、依赖 python3）→ 脚本改档位；
+    // * 没脚本但本机托管着游戏（Windows 云机既无 python3 也无 /home/user）→
+    //   内置实现改 options.txt。少了这条，按一次按钮就是 404 "点了没反应"。
+    // 两条都没有，才是真的"这台机器不支持"。
+    let mut restart = "required";
+    let mut game_status = Value::Null;
+    let detail: String;
+
+    if std::path::Path::new(&script).exists() {
+        let applied = tokio::process::Command::new("python3")
+            .arg(&script)
+            .arg(tier)
+            .output()
+            .await;
+        let (ok, out) = match applied {
+            Ok(out) if out.status.success() => (
+                true,
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            ),
+            Ok(out) => (
+                false,
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ),
+            Err(err) => (false, format!("{script}: {err}")),
+        };
+        if !ok {
+            return json_reply(stream, 500, "Internal Server Error", json!({
+                "ok": false,
+                "action": action,
+                "tier": tier,
+                "error": out,
+            }))
+            .await;
+        }
+        detail = out;
+
+        if let Some(host) = game {
+            match host.restart(cfg).await {
+                Ok(status) => {
+                    restart = "game";
+                    game_status = serde_json::to_value(&status).unwrap_or(Value::Null);
+                }
+                // 重启失败不等于切档失败：options.txt 已经落盘，下一次谁把客户端
+                // 拉起来就吃到新档位。所以这里只告警，仍然回 200 + restart=required。
+                Err(err) => log::warn!("quality: game restart failed: {err}"),
+            }
+        } else if let Ok(cmd) = std::env::var("CLOUD_STREAM_QUALITY_RESTART") {
+            match tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .spawn()
+            {
+                Ok(_) => restart = "command",
+                Err(err) => log::warn!("quality: restart command failed: {err}"),
+            }
+        }
+    } else if let Some(host) = game {
+        // 档位先落盘（毫秒级），重启交给后台：`start` 要等 MC 真起来（60–90 秒），
+        // 把它挂在 HTTP 响应上会让面板一直转"正在切换"，用户以为又没反应。
+        // 落盘必须在响应之前 —— 前端刷新看到的档位要是真的已经换了。
+        match host.set_quality_tier(tier) {
+            Ok(()) => {
+                let host = std::sync::Arc::clone(host);
+                let cfg_owned = cfg.clone();
+                let tier_owned = tier.to_owned();
+                tokio::spawn(async move {
+                    if let Err(err) = host.restart(&cfg_owned).await {
+                        // 档位已记录：下次谁把客户端拉起来就吃到新档位。
+                        log::warn!("quality: {tier_owned} 已记录但重启失败：{err}");
+                    }
+                });
+                restart = "game";
+                detail = format!("tier -> {tier}（已记录，客户端重启中，约 20–40 秒后画面恢复）");
+            }
+            Err(err) => {
+                return json_reply(stream, 500, "Internal Server Error", json!({
+                    "ok": false,
+                    "action": action,
+                    "tier": tier,
+                    "error": err,
+                }))
+                .await;
+            }
+        }
+    } else {
         return json_reply(stream, 404, "Not Found", json!({
             "ok": false,
             "action": action,
@@ -1408,55 +1577,6 @@ where
             "script": script,
         }))
         .await;
-    }
-
-    let applied = tokio::process::Command::new("python3")
-        .arg(&script)
-        .arg(tier)
-        .output()
-        .await;
-    let (ok, detail) = match applied {
-        Ok(out) if out.status.success() => (
-            true,
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        ),
-        Ok(out) => (
-            false,
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ),
-        Err(err) => (false, format!("{script}: {err}")),
-    };
-    if !ok {
-        return json_reply(stream, 500, "Internal Server Error", json!({
-            "ok": false,
-            "action": action,
-            "tier": tier,
-            "error": detail,
-        }))
-        .await;
-    }
-
-    let mut restart = "required";
-    let mut game_status = Value::Null;
-    if let Some(host) = game {
-        match host.restart(cfg).await {
-            Ok(status) => {
-                restart = "game";
-                game_status = serde_json::to_value(&status).unwrap_or(Value::Null);
-            }
-            // 重启失败不等于切档失败：options.txt 已经落盘，下一次谁把客户端
-            // 拉起来就吃到新档位。所以这里只告警，仍然回 200 + restart=required。
-            Err(err) => log::warn!("quality: game restart failed: {err}"),
-        }
-    } else if let Ok(cmd) = std::env::var("CLOUD_STREAM_QUALITY_RESTART") {
-        match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&cmd)
-            .spawn()
-        {
-            Ok(_) => restart = "command",
-            Err(err) => log::warn!("quality: restart command failed: {err}"),
-        }
     }
 
     log::info!("quality: tier={tier} applied ({restart})");

@@ -67,6 +67,14 @@ pub struct Status {
     pub started_at_unix: Option<u64>,
     pub last_exit: Option<Exit>,
     pub restarts: u32,
+    /// 云机正处在「客户端主动重启」窗口（`runtime/restarting.txt` 未过期）。
+    ///
+    /// 画质切档、下发更新都是 stop → start，中间几十秒 `state` 是 `stopped`。
+    /// 会话侧（WebGame）光靠「多久没看到在跑」去猜，重启慢一点就把会话判死；
+    /// 这个字段是云机的自述：**我在重启，不是玩家退出了**。
+    pub restarting: bool,
+    /// 重启标记落盘时刻（unix 秒）；不在重启中时为 `None`。
+    pub restarting_since: Option<u64>,
     pub display_model: &'static str,
     /// 桌面**现在**的分辨率（`EnumDisplaySettingsW` 读到的实际值）。
     ///
@@ -138,6 +146,21 @@ impl GameHost {
         &self.id
     }
 
+    /// 本次会话的目标窗口尺寸（实例覆盖优先，0 = 跟随串流分辨率）。
+    ///
+    /// **必须重读实例文件**：云机会话代理在 prepare 里刚写进去这次会话的 display
+    /// （模型/宽高），而本进程启动时缓存的那份还是上一轮的。用缓存算尺寸，就会出现
+    /// "ERP 改了分辨率、桌面却按旧值切"的漂移；读失败才退回缓存。
+    pub fn target_size_for_session(&self, cfg: &Config) -> (u32, u32) {
+        match InstanceSpec::load(&self.paths, &self.id) {
+            Ok(fresh) => fresh.target_size(cfg),
+            Err(err) => {
+                log::warn!("game: 读取实例失败，按进程启动时那份算目标尺寸：{err}");
+                self.spec.target_size(cfg)
+            }
+        }
+    }
+
     /// 起。
     ///
     /// 已经有一个活着的时候返回错误而不是再起一个：同一份 `saves` 上两个 MC
@@ -178,6 +201,19 @@ impl GameHost {
             .map_err(|e| format!("建存档目录失败 {}：{e}", saves.display()))?;
         std::fs::create_dir_all(self.paths.runtime())
             .map_err(|e| format!("建 runtime 目录失败：{e}"))?;
+
+        // 档位标记在这里落到本会话的 options.txt：MC 只在启动时读这个文件，
+        // 所以「写」必须发生在「起」之前，且目录此刻已经建好。
+        if let Ok(raw) = std::fs::read_to_string(quality_tier_file(&self.paths)) {
+            let tier = raw.trim();
+            if !tier.is_empty() {
+                match spec.apply_quality_tier(&self.paths, tier) {
+                    Ok(detail) => log::info!("game: {detail}"),
+                    // 档位写不进去不等于起不来：默认画质仍然可玩。
+                    Err(err) => log::warn!("game: 档位应用失败（继续启动）：{err}"),
+                }
+            }
+        }
 
         let plan = spec.plan(cfg, &self.paths)?;
         // 窗口形态先写进 options.txt。失败只警告：windowed 模式下缺这个文件
@@ -235,6 +271,9 @@ impl GameHost {
             guard.restarts = guard.restarts.saturating_add(1);
         }
         drop(guard);
+        // 进程起来了，重启窗口结束：旗子必须在这里撤，否则 `status()` 会一直
+        // report `restarting=true`，会话侧就永远等不到「已经恢复」。
+        let _ = std::fs::remove_file(restarting_file(&self.paths));
         Ok(self.status().await)
     }
 
@@ -353,12 +392,49 @@ impl GameHost {
     }
 
     /// 重启 = 停（如果在跑）+ 起。
+    ///
+    /// 先把「正在重启」的旗子立起来再停：stop 与 start 之间有几秒到几十秒的
+    /// `stopped`，会话侧只凭 `game.state` 分不清「重启」和「玩家退出」，
+    /// 见 [`restarting_file`] 与 `Status::restarting`。
     pub async fn restart(&self, cfg: &Config) -> Result<Status, String> {
+        self.mark_restarting();
         if self.is_running().await {
             self.stop().await?;
         }
         self.start(cfg).await
     }
+
+    /// 立「正在重启」旗（同步落盘，毫秒级）。
+    ///
+    /// 写失败只影响「重启中」这条语义，不影响重启本身 —— 会话侧还有按时间
+    /// 的宽限兜底，所以这里只告警、不阻断。
+    fn mark_restarting(&self) {
+        let marker = restarting_file(&self.paths);
+        if let Some(dir) = marker.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(err) = std::fs::write(&marker, now_unix().to_string()) {
+            log::warn!("game: 写重启标记失败 {}：{err}", marker.display());
+        }
+    }
+
+    /// 记下档位（同步落盘，毫秒级）。
+    ///
+    /// 拆出来是为了让控制端点**先落盘再返回**：客户端重启要 60–90 秒，不该让
+    /// 浏览器干等；而"档位已记下"必须在响应里是真的，否则前端刷新看到旧档会
+    /// 以为按钮又没生效。重启由调用方 `restart`。
+    pub fn set_quality_tier(&self, tier: &str) -> Result<(), String> {
+        if !matches!(tier, "high" | "balanced" | "turbo") {
+            return Err(format!("unknown quality tier: {tier}"));
+        }
+        let marker = quality_tier_file(&self.paths);
+        if let Some(dir) = marker.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("建 runtime 目录失败：{e}"))?;
+        }
+        std::fs::write(&marker, tier)
+            .map_err(|e| format!("写档位标记失败 {}：{e}", marker.display()))
+    }
+
 
     /// 崩溃自愈：非主动退出且退出码非 0 时，等 `restart_backoff_sec` 再起，
     /// 最多 `restart_max` 次。
@@ -475,6 +551,27 @@ impl GameHost {
         // "画面没铺满"的现场，所以两个都报。
         let actual = crate::dispatch::display::current().unwrap_or(size);
 
+        // 重启窗口：标记存在且未过期才算。过期（例如重启失败后再没人把进程拉起来）
+        // 一律按「不在重启中」处理 —— 否则会话侧会一直等一个永远不会来的进程。
+        let now = now_unix();
+        let restarting_since = std::fs::read_to_string(restarting_file(&self.paths))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|at| now.saturating_sub(*at) <= RESTARTING_TTL_SECS);
+        let restarting = restarting_since.is_some();
+
+        // 显示模型也重读：本次会话用哪个模型是 agent 在 prepare 里刚写进实例文件
+        // 的，进程启动时缓存的那份可能还是上一轮（甚至上一台机器）的取值。health
+        // 报错模型会直接误导判读 —— 明明这局是 exclusive，报 windowed，于是所有
+        // "窗口比桌面大"都看着像异常。
+        let display_model = match InstanceSpec::load(&self.paths, &self.id)
+            .map(|fresh| fresh.display.model)
+            .unwrap_or(self.spec.display.model)
+        {
+            DisplayModel::Exclusive => "exclusive",
+            DisplayModel::Windowed => "windowed",
+        };
+
         Status {
             instance: self.id.clone(),
             name: if self.spec.name.is_empty() {
@@ -488,10 +585,9 @@ impl GameHost {
             started_at_unix,
             last_exit,
             restarts,
-            display_model: match self.spec.display.model {
-                DisplayModel::Exclusive => "exclusive",
-                DisplayModel::Windowed => "windowed",
-            },
+            restarting,
+            restarting_since,
+            display_model,
             display_width: actual.0,
             display_height: actual.1,
             display_target_width: size.0,
@@ -650,6 +746,30 @@ fn post_close(_hwnd: u64) -> bool {
 #[cfg(not(windows))]
 fn window_alive(_hwnd: u64) -> bool {
     false
+}
+
+/// 档位标记：控制端点写下它，紧接着的 `start` 把它应用进本会话的 `options.txt`。
+///
+/// 放 runtime 而不是直接写存档：存档目录是每会话的，控制请求到达时它可能刚被
+/// 上一轮收尾删掉、也可能还没被 prepare 建出来。
+fn quality_tier_file(paths: &Paths) -> std::path::PathBuf {
+    paths.runtime().join("quality-tier.txt")
+}
+
+/// 「正在重启」标记的最长有效期（秒）。
+///
+/// 正常重启 60–120 秒就能起来，旗子由 `start_inner` 在 spawn 成功后撤掉；
+/// 这个上限只用来兜住「旗子立了但重启失败、又没人再起」的情况，避免会话侧
+/// 无限期地等。600 秒 ≈ 十次正常启动的时间。
+const RESTARTING_TTL_SECS: u64 = 600;
+
+/// 「正在重启」标记：`restart()` 在 stop 之前写下 unix 秒，`start` 成功后删除。
+///
+/// 为什么不用「多久没看到在跑」去推断：那是猜。重启慢一点（这台机器实测
+/// 60–90 秒），猜的一方就会把会话判死，玩家点一下画质就掉回登录页。
+/// 让云机自己说「我在重启」，会话侧只做一件事：相信它，并给一个上限。
+fn restarting_file(paths: &Paths) -> std::path::PathBuf {
+    paths.runtime().join("restarting.txt")
 }
 
 #[cfg(test)]

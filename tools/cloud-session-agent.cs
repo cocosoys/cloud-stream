@@ -296,8 +296,19 @@ public static class CloudSessionAgent
 
     static string Field(string json, string name)
     {
-        var m = Regex.Match(json ?? "", "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"([^\"]*)\"");
-        return m.Success ? m.Groups[1].Value : "";
+        // 同时接受 "..." 字符串与裸数字/布尔：显示参数在 JSON 里是数字，
+        // 若只认带引号的写法，服务端就得把 width/height 也塞成字符串，徒增别扭。
+        var m = Regex.Match(json ?? "", "\"" + Regex.Escape(name) + "\"\\s*:\\s*(\"([^\"]*)\"|[0-9]+|true|false)");
+        if (!m.Success) return "";
+        return m.Groups[2].Success ? m.Groups[2].Value : m.Groups[1].Value;
+    }
+
+    /// 取整：缺失/非数字一律给 fallback（显示参数拼 JSON 时不能被空值拼成半截数字）。
+    static int IntOr(string raw, int fallback)
+    {
+        int v;
+        if (raw != null && raw.Length > 0 && int.TryParse(raw, out v)) return v;
+        return fallback;
     }
 
     static void Respond(HttpListenerContext ctx, int code, string json)
@@ -370,7 +381,15 @@ public static class CloudSessionAgent
             string state = m.Success ? m.Groups[1].Value : "unknown";
             var pm = Regex.Match(raw, "\"game\"\\s*:\\s*\\{.*?\"pid\"\\s*:\\s*(\\d+|null)", RegexOptions.Singleline);
             string pid = pm.Success ? pm.Groups[1].Value : "null";
-            return "{\"state\":\"" + state + "\",\"pid\":" + pid + "}";
+            // 「正在重启」是云机对 stream-server 的自述（restart 落标记、start 撤标记）。
+            // 原样透传给 WebGame：会话监控据此在重启窗口内不判死，而不是靠"多久
+            // 没看到在跑"去猜一个时间。
+            var rm = Regex.Match(raw, "\"restarting\"\\s*:\\s*(true|false)");
+            string restarting = (rm.Success && rm.Groups[1].Value == "true") ? "true" : "false";
+            var rs = Regex.Match(raw, "\"restarting_since\"\\s*:\\s*(\\d+|null)");
+            string since = rs.Success ? rs.Groups[1].Value : "null";
+            return "{\"state\":\"" + state + "\",\"pid\":" + pid
+                + ",\"restarting\":" + restarting + ",\"restartingSince\":" + since + "}";
         }
         catch (Exception ex) { return "{\"state\":\"unknown\",\"error\":\"" + Escape(ex.Message) + "\"}"; }
     }
@@ -781,8 +800,47 @@ public static class CloudSessionAgent
         string pkgUrl = Field(body, "clientUrl");
         string pkgSha = Field(body, "clientSha256");
         string pkgTarget = Field(body, "clientTargetDir");
+        // 进服目标由"发起这次会话的游戏服"下发：云机可能被多个服共用，也可能绑定在
+        // A 服却由 B 服发起会话，靠本机配置推是错的（曾把 1.20.1 的客户端指去连 1.12.2
+        // 的 25574）。格式 "host:port"，空 = 沿用配置里的 mc_report_url 主机。
+        string gameServer = Field(body, "gameServer");
+        if (gameServer.Length > 0)
+        {
+            int colon = gameServer.LastIndexOf(':');
+            if (colon > 0 && colon < gameServer.Length - 1)
+            {
+                string h = gameServer.Substring(0, colon);
+                int p;
+                if (h.Length > 0 && int.TryParse(gameServer.Substring(colon + 1), out p) && p > 0 && p < 65536)
+                {
+                    ServerHost = h;
+                    ServerPort = p;
+                }
+            }
+        }
         if (pkgTarget.Length > 0 && !Regex.IsMatch(pkgTarget, "^[A-Za-z0-9._-]{1,64}$"))
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid clientTargetDir\"}"); return; }
+
+        // 显示参数由平台每次 prepare 下发（全局默认 + 这台机器的覆盖，ERP 可改）。
+        // 历史上这里是硬编码 windowed + fullscreen:false，导致 1.12.2 永远带标题栏与
+        // 16px 边框；现在形态由业务侧决定，云机只负责在启动前落盘。
+        // 平台没下发（老服务端/字段缺失）时按真全屏处理：窗口化只是调试选项，不能是默认结果。
+        string displayModel = Field(body, "displayModel");
+        bool fullscreen = !(displayModel.Length > 0
+            && displayModel.Equals("windowed", StringComparison.OrdinalIgnoreCase));
+        int guiScale = IntOr(Field(body, "displayGuiScale"), 0);
+        if (guiScale <= 0 || guiScale > 4) guiScale = 2;
+        int maxFps = IntOr(Field(body, "displayMaxFps"), 0);
+        if (maxFps <= 0 || maxFps > 260) maxFps = 120;
+        // 0 = 跟随串流分辨率：1.12.2 的 LWJGL2 会把 --width/--height 当客户区，再叠
+        // 16px 边框 + 20px 标题栏，填满 1920×1080 反而越界，这正是"标题栏+任务栏露出来"的根因。
+        int winW = IntOr(Field(body, "displayWidth"), 0);
+        int winH = IntOr(Field(body, "displayHeight"), 0);
+        if (winW < 0) winW = 0;
+        if (winH < 0) winH = 0;
+        string taskbarMode = Field(body, "displayTaskbar").ToLowerInvariant();
+        if (taskbarMode != "auto" && taskbarMode != "always" && taskbarMode != "never") taskbarMode = "";
+
         bool dry = ctx.Request.QueryString["dry"] == "1";
         if (sessionId.Length == 0 || !Regex.IsMatch(sessionId, "^[A-Za-z0-9_-]{1,64}$"))
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid sessionId\"}"); return; }
@@ -835,7 +893,20 @@ public static class CloudSessionAgent
                 File.WriteAllText(Path.Combine(sessionDir, "options.txt"),
                     // pauseOnLostFocus:false —— 云机窗口永远不是"用户焦点"，默认值 true 会让游戏
                     // 一失焦就弹 Game Menu，串流画面永远停在菜单上（1.12.2/1.20.1 实测都这样）
-                    "version:" + Version + "\r\nfullscreen:false\r\nrenderDistance:8\r\nguiScale:2\r\nfancyGraphics:true\r\nenableVsync:false\r\nmaxFps:120\r\npauseOnLostFocus:false\r\nonboardAccessibility:false\r\noverrideWidth:1920\r\noverrideHeight:1080\r\n", new UTF8Encoding(false));
+                    // fullscreen 由平台下发。override* 只给 windowed 写：真全屏下 MC 完全忽略它，
+                    // 落一份"看起来会生效、实际不生效"的尺寸只会让后来人对着一份假参数排查。
+                    "version:" + Version + "\r\n"
+                    + "fullscreen:" + (fullscreen ? "true" : "false") + "\r\n"
+                    + "renderDistance:8\r\n"
+                    + "guiScale:" + guiScale + "\r\n"
+                    + "fancyGraphics:true\r\n"
+                    + "enableVsync:false\r\n"
+                    + "maxFps:" + maxFps + "\r\n"
+                    + "pauseOnLostFocus:false\r\n"
+                    + "onboardAccessibility:false\r\n"
+                    + ((!fullscreen && winW > 0 && winH > 0)
+                        ? "overrideWidth:" + winW + "\r\noverrideHeight:" + winH + "\r\n"
+                        : ""), new UTF8Encoding(false));
                 // log4j 永远写 cwd（=客户端目录），每会话清一次，避免跨会话串日志
                 var logDir = Path.Combine(clientDir, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
@@ -847,11 +918,19 @@ public static class CloudSessionAgent
                     + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
                     + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": " + GuessJavaMajor(JavaPath) + ", \"heap_mb\": 2048},\r\n"
                     + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + ServerPort + "\", \"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
-                    + "  \"display\": {\"model\": \"windowed\"},\r\n"
+                    + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
+                    + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
+                    + "},\r\n"
                     + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
                     + "}\r\n";
                 File.WriteAllText(Path.Combine(GamesRoot, "instances", InstanceId + ".json"), instanceJson, new UTF8Encoding(false));
 
+                // 任务栏必须在游戏启动前就处理掉：启动后再藏，第一帧已经带着任务栏进了画面。
+                if (!dry && taskbarMode.Length > 0)
+                {
+                    try { StreamControl("taskbar/" + taskbarMode); }
+                    catch (Exception ex) { Say("taskbar " + taskbarMode + " 失败（不影响会话）：" + ex.Message); }
+                }
                 if (!dry) StreamControl("game/start");
                 CurrentSession = dry ? "" : sessionId;
                 Player = dry ? "" : player;

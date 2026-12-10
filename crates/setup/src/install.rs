@@ -211,14 +211,18 @@ pub fn print_task_xml(args: &[String]) -> i32 {
         root.display()
     );
     let account = sys::current_account().unwrap_or_else(|| r"DOMAIN\user".to_owned());
+    // 与 `register_task` 保持同一口径：动作是 `wscript.exe "<wrapper.vbs>"`，
+    // 这里只渲染 XML 不落 wrapper（属于诊断命令，不该在别人机器上写文件）。
+    let wrapper = wrapper_path(&root, "stream-server");
+    let task_args = format!("\"{}\"", wrapper.display());
     print!(
         "{}",
         task_xml(
-            &root.join("stream-server.exe"),
+            Path::new(WSCRIPT),
             &root,
             &account,
             &boundary(),
-            "--run",
+            &task_args,
             "cloud-stream 推流服务（每分钟检查一次，进程没了就拉起来）",
         )
     );
@@ -887,6 +891,55 @@ fn open_agent_inbound(account: Option<&str>, report: &Report) {
 ///   全部机制就在这一行：活着的实例挡住新实例，死掉之后下一次触发把它拉回来。
 /// * `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>` —— 不限时。`schtasks`
 ///   对重复任务的默认上限是 72 小时，会悄悄杀掉一个已经跑了三天的服务。
+/// 无窗口启动用的宿主：`wscript.exe` 是 GUI 子系统，自己不建控制台。
+///
+/// 曾经用的是 `powershell.exe -WindowStyle Hidden -File <wrapper.ps1>`：任务能被
+/// 拉起、进程也在跑，但 Task Scheduler 拉起的 powershell **仍会显一个控制台窗口**
+/// （.130 真机截图可见），所以换成了 wscript。
+const WSCRIPT: &str = r"C:\Windows\System32\wscript.exe";
+
+/// wrapper 落在 `<root>\scripts\run-<task>.vbs`（task 名全小写，避免大小写混用）。
+fn wrapper_path(root: &Path, task: &str) -> std::path::PathBuf {
+    root.join("scripts")
+        .join(format!("run-{}.vbs", task.to_ascii_lowercase()))
+}
+
+/// 生成"无窗口启动"的 VBScript wrapper。
+///
+/// 为什么是 .vbs 而不是 .ps1：`powershell -WindowStyle Hidden` 由 Task Scheduler
+/// 拉起时**仍然有控制台窗口**（.130 真机截图里那格黑色终端就是它），
+/// `Start-Process -WindowStyle Hidden` 只在手工从已隐藏的宿主里调用时才干净。
+/// `wscript.exe` 本身没有控制台，`sh.Run cmd, 0, True` 里的 `0` 才是真正把窗口
+/// 从创建阶段就隐藏（STARTF_USESHOWWINDOW = SW_HIDE）。
+///
+/// `True`（等待）不是可选项：不等待的话 wrapper 立刻退出、任务状态变 Ready，
+/// 1 分钟重复触发会再起一份 agent 去抢 8090（实测报"前缀 http://+:8090/ 注册冲突"）。
+///
+/// 参数引号：VBS 里 `"""` = 一个双引号。整条命令行拼成
+/// `"C:\…\x.exe" --config="C:\…\stream-config.toml"` —— `--config=` 的引号必须
+/// 保留，否则带空格的路径会被拆成两个参数，agent 读不到配置（日志报
+/// `auth_token 为空`，这个坑在 .130 上踩过两次）。
+fn write_wrapper(root: &Path, task: &str, exe: &Path, args: &str) -> Result<std::path::PathBuf, String> {
+    let path = wrapper_path(root, task);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+    }
+    // VBS 字符串里没有转义字符，双引号只能靠 `""`（两个连续引号 = 一个字面引号）。
+    let vbs_quote = |s: &str| s.replace('"', "\"\"");
+    let cmdline = format!("\"{}\" {}", vbs_quote(&exe.to_string_lossy()), args);
+    let text = format!(
+        "' 由 cloud-stream 安装器生成：无窗口拉起 {}，并等它退出（看门狗靠这个判断在跑）\r\n\
+         Set sh = CreateObject(\"WScript.Shell\")\r\n\
+         sh.CurrentDirectory = \"{}\"\r\n\
+         sh.Run \"{}\", 0, True\r\n",
+        task,
+        vbs_quote(&root.to_string_lossy()),
+        vbs_quote(&cmdline)
+    );
+    std::fs::write(&path, text).map_err(|e| format!("写不进 {}：{e}", path.display()))?;
+    Ok(path)
+}
+
 fn task_xml(exe: &Path, root: &Path, account: &str, boundary: &str, args: &str, description: &str) -> String {
     let exe = xml_escape(&exe.to_string_lossy());
     let root = xml_escape(&root.to_string_lossy());
@@ -996,7 +1049,28 @@ fn register_task(
     let account = account.ok_or(
         "拿不到要注册给哪个账户（%USERNAME% 是空的），没法保证任务落在桌面会话里",
     )?;
-    let xml = task_xml(exe, root, account, &boundary(), args, description);
+    // 隐藏启动：任务动作不能直接指向 console 程序 —— 那样会在桌面会话里弹一个
+    // 控制台窗口，串流画面被它盖住（真机上截图可见一个黑色终端）。
+    //
+    // 试过 `powershell -WindowStyle Hidden -File wrapper.ps1`：任务能被拉起、程序
+    // 也在跑，但 **Task Scheduler 拉起的 powershell 仍然会显一个控制台窗口**
+    // （.130 上截图证实），所以这条路不算"隐藏"。
+    //
+    // 现在走 wscript + .vbs：wscript.exe 是 GUI 子系统程序，本身没有控制台；
+    // vbs 里 `sh.Run "<exe> <args>", 0, True` 的第二个参数 0 = 子进程 SW_HIDE，
+    // 第三个 True = 等它退出，于是任务状态一直 Running，
+    // `MultipleInstancesPolicy=IgnoreNew` 继续当"进程没了就拉起来"的看门狗。
+    let wrapper = write_wrapper(root, task, exe, args)?;
+    let inner = wrapper.to_string_lossy().into_owned();
+    let task_args = format!("\"{}\"", inner);
+    let xml = task_xml(
+        Path::new(WSCRIPT),
+        root,
+        account,
+        &boundary(),
+        &task_args,
+        description,
+    );
     let file = std::env::temp_dir().join(format!("cloud-stream-task-{}.xml", std::process::id()));
     // schtasks 的导出就是 UTF-16，导入同样接受它。写成 UTF-8 而声明写 UTF-16
     // 会被拒（"XML 无效"），而声明写成 UTF-8 又得赌 schtasks 有没有按声明读 ——
@@ -1042,10 +1116,24 @@ fn register_task(
         }
         Err(err) => return Err(format!("任务已经创建，但回读时出错：{err}")),
     };
-    if !dump.contains(marker) {
+    // 动作里现在指向的是 wrapper 脚本，所以"参数有没有丢"要分两处看：
+    // 任务 XML 里必须出现 wrapper 的文件名，wrapper 正文里必须出现真正的参数
+    // （`--run` / `--config=`）。只看 XML 会漏掉 wrapper 没写全的情况。
+    let wrapper_name = wrapper
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !dump.contains(&wrapper_name) {
         return Err(format!(
-            "任务建好了，但动作里没有 {marker}。用这条命令看一眼：\n\
+            "任务建好了，但动作里没有 {wrapper_name}。用这条命令看一眼：\n\
              schtasks /Query /TN {task} /XML"
+        ));
+    }
+    let wrapper_text = std::fs::read_to_string(&wrapper).unwrap_or_default();
+    if !wrapper_text.to_lowercase().contains(&marker.to_lowercase()) {
+        return Err(format!(
+            "任务建好了，但 wrapper 里没有 {marker}（{}）。",
+            wrapper.display()
         ));
     }
     if !dump.contains("interactivetoken") {
@@ -1212,12 +1300,16 @@ mod tests {
     #[test]
     fn task_xml_keeps_the_three_decisions() {
         let xml = task_xml(
-            Path::new(r"C:\cs\stream-server.exe"),
+            Path::new(WSCRIPT),
             Path::new(r"C:\cs"),
             r"PC\me",
             "2026-11-12T10:00:00",
+            r#""C:\cs\scripts\run-x.vbs""#,
+            "desc",
         );
-        assert!(xml.contains("<Arguments>--run</Arguments>"));
+        // 动作现在是 wscript + vbs（无窗口启动），不再是 exe 本体。
+        assert!(xml.contains("<Command>C:\\Windows\\System32\\wscript.exe"));
+        assert!(xml.contains(".vbs"));
         assert!(xml.contains("<WorkingDirectory>C:\\cs</WorkingDirectory>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
