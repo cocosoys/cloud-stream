@@ -17,17 +17,22 @@ public static class CloudSessionAgent
 {
     static string Port = "8090";
     static string CloudKey = "";
+    // 猜错也只是多一次重试（StreamCall 里会纠正并记住），所以这里给一个保守起点。
     static string StreamBase = "https://127.0.0.1:8080";
+    static int StreamPort = 8080;
     // 默认根按“含 stream-server.exe 的那一级目录”推导，兼容 agent 放在
     // <root>\tools\agent 的安装布局；显式 --root= 仍然优先。
     static string Root = FindInstallRoot();
     static string GamesRoot = Path.Combine(Root, "games");
-    static string ClientDirName = "1.12.2-Forge_14.23.5.2864";
-    static string JavaPath = Path.Combine(Root, "tools", "jdk8", "bin", "javaw.exe");
-    static string InstanceId = "mc-1.12.2";
-    static string Version = "1.12.2-Forge_14.23.5.2864";
-    static string ServerHost = "192.168.59.129";
-    static int ServerPort = 25574;
+    // 下面这几项**没有默认值**：它们回答的是"这台机器起哪个客户端、连哪台服"，
+    // 只有 config + ERP 下发知道答案。写死一个实验室取值的结果不是"能跑"，而是
+    // "能跑但跑错"——连到别人的服、起错版本，日志里一切都正常，最难查。
+    static string ClientDirName = "";
+    static string JavaPath = "";
+    static string InstanceId = "";
+    static string Version = "";
+    static string ServerHost = "";
+    static int ServerPort = 0;
     /** WebGame 的完整 origin（含 scheme/port），进度推送与配置读取都用它。 */
     static string McBase = "";
     static object Gate = new object();
@@ -80,7 +85,7 @@ public static class CloudSessionAgent
 
     /// <summary>
     /// 读 stream-config.toml 的顶层键。只认本文件需要的几个，值支持单双引号。
-    /// 任何读失败都返回空字典，让 CLI 默认值继续生效；不把配置解析做成硬依赖。
+    /// 任何读失败都返回空字典 —— 缺什么由后面的显式检查说清楚，不在解析层猜默认值。
     /// </summary>
     static Dictionary<string, string> ReadToml(string path)
     {
@@ -116,11 +121,16 @@ public static class CloudSessionAgent
             string g = v.Trim();
             if (g.Length > 0) GamesRoot = Path.IsPathRooted(g) ? g : Path.Combine(Root, g);
         }
-        int streamPort = 8080;
-        if (cfg.TryGetValue("port", out v)) int.TryParse(v.Trim(), out streamPort);
+        if (cfg.TryGetValue("port", out v)) int.TryParse(v.Trim(), out StreamPort);
+        // 是否 TLS 要跟 stream-server 用**同一份证据**：它在启动时只看 <root>\cert.pem
+        // 与 key.pem 是否存在就开 TLS（见 run.rs），toml 里的 tls_cert/tls_key 只是
+        // 换个位置放证书。以前这里只看 toml 的两个键，设备上证书是安装时就生成在
+        // 根目录的，于是 agent 一律走 http 去打 TLS 端口。证书存在即 https。
         bool tls = cfg.ContainsKey("tls_cert") && cfg["tls_cert"].Trim().Length > 0
                 && cfg.ContainsKey("tls_key") && cfg["tls_key"].Trim().Length > 0;
-        StreamBase = (tls ? "https://127.0.0.1:" : "http://127.0.0.1:") + streamPort;
+        if (!tls && File.Exists(Path.Combine(Root, "cert.pem")) && File.Exists(Path.Combine(Root, "key.pem")))
+            tls = true;
+        StreamBase = (tls ? "https://127.0.0.1:" : "http://127.0.0.1:") + StreamPort;
         // mc_report_url 是 WebGame 的完整 endpoint；取它的 scheme/host/port 当游戏进服地址。
         if (cfg.TryGetValue("mc_report_url", out v) && !string.IsNullOrEmpty(v.Trim()))
         {
@@ -137,7 +147,8 @@ public static class CloudSessionAgent
     }
 
     /** 从 <game_root>\instances\<game_instance>.json 读 client_dir / game.version / java.path，
-        补上命令行没给的 --target-dir / --version / --java。读取失败只记日志、沿用默认值，不阻断启动。 */
+        补上命令行没给的 --target-dir / --version / --java。读取失败只记日志 ——
+        缺什么由 Main 里的显式检查拒绝启动，不在这里猜一个默认值顶上去。 */
     static void DeriveFromInstance(bool keepDir, bool keepVersion, bool keepJava)
     {
         string id = InstanceId == null ? "" : InstanceId.Trim();
@@ -145,7 +156,8 @@ public static class CloudSessionAgent
         string file = Path.Combine(GamesRoot, "instances", id + ".json");
         if (!File.Exists(file))
         {
-            Say("instance=" + id + ": 没找到 " + file + "，沿用默认 targetDir=" + ClientDirName + " version=" + Version + " java=" + JavaPath);
+            Say("instance=" + id + ": 没找到 " + file + "，客户端目录/版本只能靠 ERP 下发或命令行给（targetDir='"
+                + ClientDirName + "' version='" + Version + "'）");
             return;
         }
         try
@@ -233,6 +245,35 @@ public static class CloudSessionAgent
         // 两份真相（cmd 参数 + 配置）一旦漂移，就会出现"配置说 1.20.1、实际起 1.12.2"的怪状。
         if (cliTarget.Length == 0 || cliVersion.Length == 0 || cliJava.Length == 0)
             DeriveFromInstance(cliTarget.Length > 0, cliVersion.Length > 0, cliJava.Length > 0);
+
+        // 派生之后仍为空，就是"配置不全"。这三种情况继续跑下去的结局都一样：
+        // 进程活着，但每次 prepare 都起错东西。宁可在这里退出 —— agent 由计划任务
+        // 拉起，退出会在 agent.log 留一行能直接照做的原因。
+        if (InstanceId.Length == 0)
+        {
+            Say("game_instance 未配置：请在 stream-config.toml 里写 game_instance = \"<实例 id>\""
+                + "（对应 <game_root>\\instances\\<id>.json）。agent 退出。");
+            return 2;
+        }
+        // 版本目录名与客户端目录同名的约定：clients\<ver>\versions\<ver>\，
+        // 实例 json 没写 game.version 时就用目录名，不另编一个版本号。
+        if (Version.Length == 0 && ClientDirName.Length > 0) Version = ClientDirName;
+        if (ClientDirName.Length == 0 || Version.Length == 0)
+        {
+            Say("无法确定客户端版本：instances\\" + InstanceId + ".json 缺 client_dir / game.version，"
+                + "启动参数也没给 --target-dir/--version。agent 退出。");
+            return 2;
+        }
+        // 安装布局约定：安装包不带 JDK，但允许管理员把一份 8 放在 <root>\tools\jdk8。
+        // 只有真的存在才用它；不存在就留空，让 stream-server 按版本 json 自己挑。
+        if (JavaPath.Length == 0)
+        {
+            string conv = Path.Combine(Root, "tools", "jdk8", "bin", "javaw.exe");
+            if (File.Exists(conv)) JavaPath = conv;
+        }
+        if (ServerHost.Length == 0 || ServerPort <= 0)
+            Say("警告：还不知道要连哪台游戏服（stream-config.toml 无 mc_report_url，也未给"
+                + " --server-host/--server-port）。/session/prepare 会一直拒绝，直到 ERP 在请求里带 gameServer。");
         if (CloudKey.Trim().Length == 0)
         {
             Say("auth_token 为空：请先启动 stream-server 让它生成口令，或用 --key 指定与 WebGame cloud-key 相同的值。");
@@ -373,9 +414,7 @@ public static class CloudSessionAgent
     {
         try
         {
-            var wc = new WebClient();
-            wc.Headers["Authorization"] = "Bearer " + CloudKey;
-            string raw = wc.DownloadString(StreamBase + "/api/v1/health?token=" + Uri.EscapeDataString(CloudKey));
+            string raw = StreamCall("health", null);
             // game 里有嵌套对象（last_exit），不能用 [^}]* 截断
             var m = Regex.Match(raw, "\"game\"\\s*:\\s*\\{.*?\"state\"\\s*:\\s*\"([^\"]*)\"", RegexOptions.Singleline);
             string state = m.Success ? m.Groups[1].Value : "unknown";
@@ -394,12 +433,56 @@ public static class CloudSessionAgent
         catch (Exception ex) { return "{\"state\":\"unknown\",\"error\":\"" + Escape(ex.Message) + "\"}"; }
     }
 
-    static void StreamControl(string action)
+    /// 调 stream-server 的一个端点。`body == null` 走 GET，否则 POST。
+    ///
+    /// 唯一特殊处理是 scheme 猜错时的**一次**纠正：明文 HTTP 打到 TLS 端口上，
+    /// .NET 会把握手字节当成状态行，报 `服务器提交了协议冲突. Section=ResponseStatusLine`。
+    /// curl 能容忍这类字节，所以现场的表现一直是"curl 通、agent 不通"。
+    static string StreamCall(string action, string body)
+    {
+        try
+        {
+            return StreamCallOnce(action, body);
+        }
+        catch (Exception ex)
+        {
+            if (!LooksLikeSchemeMismatch(ex)) throw;
+            string other = StreamBase.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                ? "http://127.0.0.1:" + StreamPort
+                : "https://127.0.0.1:" + StreamPort;
+            Say("stream-server 的 scheme 猜错了（" + ex.Message + "），改用 " + other + " 重试一次");
+            StreamBase = other;
+            return StreamCallOnce(action, body);
+        }
+    }
+
+    static string StreamCallOnce(string action, string body)
     {
         var wc = new WebClient();
         wc.Headers["Authorization"] = "Bearer " + CloudKey;
         wc.Headers["Content-Type"] = "application/json";
-        wc.UploadString(StreamBase + "/api/v1/control/" + action + "?token=" + Uri.EscapeDataString(CloudKey), "POST", "{}");
+        string url = StreamBase + "/api/v1/" + action + "?token=" + Uri.EscapeDataString(CloudKey);
+        if (body == null) return wc.DownloadString(url);
+        return wc.UploadString(url, "POST", body);
+    }
+
+    /// 这个异常是不是"拿错了 scheme"。认清这一点比认出具体文案更重要：
+    /// 中文系统是"服务器提交了协议冲突"，英文系统是 "protocol violation"。
+    static bool LooksLikeSchemeMismatch(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+        {
+            string m = e.Message ?? "";
+            if (m.IndexOf("ResponseStatusLine", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (m.IndexOf("protocol violation", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (m.IndexOf("协议冲突", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    static void StreamControl(string action)
+    {
+        StreamCall("control/" + action, "{}");
     }
 
     // ===== 客户端包版本 =====
@@ -818,6 +901,18 @@ public static class CloudSessionAgent
                 }
             }
         }
+        if (ServerHost.Length == 0 || ServerPort <= 0)
+        {
+            Respond(ctx, 500, "{\"ok\":false,\"error\":\"no game server: stream-config.toml 缺 mc_report_url，"
+                + "且本次请求未带 gameServer（host:port）\"}");
+            return;
+        }
+        if (ClientDirName.Length == 0 && pkgTarget.Length == 0)
+        {
+            Respond(ctx, 500, "{\"ok\":false,\"error\":\"no client target dir: 实例 json 缺 client_dir，"
+                + "且本次请求未带 clientTargetDir\"}");
+            return;
+        }
         if (pkgTarget.Length > 0 && !Regex.IsMatch(pkgTarget, "^[A-Za-z0-9._-]{1,64}$"))
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid clientTargetDir\"}"); return; }
 
@@ -916,7 +1011,10 @@ public static class CloudSessionAgent
                     + "  \"name\": \"cloud session " + sessionId + "\",\r\n"
                     + "  \"client_dir\": \"clients/" + ClientDirName + "\",\r\n"
                     + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
-                    + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": " + GuessJavaMajor(JavaPath) + ", \"heap_mb\": 2048},\r\n"
+                    + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": "
+                    // JavaPath 为空 = 让 stream-server 按版本 json 的 javaVersion 自己挑；
+                    // 此时不能顺手写一个 8，那会把 1.20+ 的客户端钉死在 Java 8 上。
+                    + (JavaPath.Length == 0 ? 0 : GuessJavaMajor(JavaPath)) + ", \"heap_mb\": 2048},\r\n"
                     + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + ServerPort + "\", \"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
                     + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
                     + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
