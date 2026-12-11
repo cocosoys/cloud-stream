@@ -35,9 +35,9 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::config::Config;
 use crate::http::{header_value, write_http};
 
-/// Cap on a single upload request body (64 MiB slices, 256 MiB headroom for
-/// the plain single-POST path and proxies in front).
-pub const MAX_UPLOAD_BODY: usize = 256 * 1024 * 1024;
+/// 单次上传**不在这里设上限**：包多大由 WebGame 侧决定，云机再拍一个数只会在
+/// 两边漂移之后变成"面板说行、云机回 413"。真正需要守的两件事各有其位 ——
+/// 磁盘占用由 [`Config::upload_quota_mb`] 管，内存由读取端按实际字节增长的方式管。
 
 /// Stream chunks used while downloading a file attachment.
 const DOWNLOAD_CHUNK: usize = 64 * 1024;

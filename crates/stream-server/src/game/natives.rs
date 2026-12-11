@@ -244,18 +244,17 @@ mod tests {
     #[test]
     fn classifier_substitutes_arch() {
         let old = serde_json::json!({"natives": {"windows": "natives-windows"}});
-        assert_eq!(windows_classifier(&old).as_deref(), Some("natives-windows"));
+        assert_eq!(os_classifier(&old).as_deref(), Some("natives-windows"));
         let new = serde_json::json!({"natives": {"windows": "natives-windows-${arch}"}});
-        assert_eq!(windows_classifier(&new).as_deref(), Some("natives-windows-64"));
+        assert_eq!(os_classifier(&new).as_deref(), Some("natives-windows-64"));
         let mac = serde_json::json!({"natives": {"osx": "natives-osx"}});
-        assert_eq!(windows_classifier(&mac), None, "没有 windows 段的库不参与");
+        assert_eq!(os_classifier(&mac), None, "没有当前平台段的库不参与");
     }
 
     #[test]
     fn maven_path_appends_the_classifier() {
         assert_eq!(
-            maven_path("org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209", "natives-windows")
-                .as_deref(),
+            maven_path("org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209", "natives-windows"),
             Some(
                 ["org","lwjgl","lwjgl","lwjgl-platform","2.9.4-nightly-20150209","lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar"]
                     .join(super::super::platform::MAVEN_SEP)
@@ -263,7 +262,7 @@ mod tests {
         );
         // 名字里已经带 classifier 时不重复拼。
         assert_eq!(
-            maven_path("a.b:c:1:natives-windows", "natives-windows").as_deref(),
+            maven_path("a.b:c:1:natives-windows", "natives-windows"),
             Some(["a","b","c","1","c-1-natives-windows.jar"].join(super::super::platform::MAVEN_SEP))
         );
     }

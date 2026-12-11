@@ -445,20 +445,13 @@ where
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0);
-            if clen > file_transfer::MAX_UPLOAD_BODY {
-                write_http(
-                    &mut stream,
-                    413,
-                    "Payload Too Large",
-                    "application/json; charset=utf-8",
-                    br#"{"status":"error","message":"request body too large"}"#,
-                )
-                .await?;
-                return Ok(());
-            }
-            // The body may already have arrived with the head; read only the
-            // remaining bytes, never re-read what `read_head` consumed.
-            let mut body = Vec::with_capacity(clen);
+            // 这里**不设业务上限**：一次上传能有多大是 WebGame 侧的决定，云机再
+            // 拍一个数只会在两边漂移之后变成"面板说行、云机回 413"。
+            //
+            // 但预分配不能跟着 `Content-Length` 走 —— 那是客户端说了算的数，
+            // 一次 `Vec::with_capacity(2 GiB)` 就等于一个请求换一次内存放大。
+            // 只按实际到达的数据增长；能放下多少由系统和租户配额决定。
+            let mut body = Vec::with_capacity(clen.min(8 * 1024 * 1024));
             body.extend_from_slice(&extra);
             extra.clear();
             let need = clen.saturating_sub(body.len());

@@ -6,8 +6,17 @@
 //!
 //! 联合 `xclip` 用，就能验"跨进程"而不是自己跟自己说话。
 
+#[cfg(not(windows))]
 use std::time::Duration;
 
+/// 这个探针验的是 X11 的 CLIPBOARD 所有权，Windows 上没有对应语义；
+/// `ClipboardSink::uplink_bytes()` 也只存在于 Linux 实现里。
+#[cfg(windows)]
+fn main() {
+    eprintln!("m5_clip_probe 只用于 Linux/X11（需要 DISPLAY 与 xclip）");
+}
+
+#[cfg(not(windows))]
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "read".to_owned());
     println!("display = {:?}  mode = {mode}", std::env::var("DISPLAY"));

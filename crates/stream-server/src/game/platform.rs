@@ -74,6 +74,25 @@ pub const MAVEN_SEP: &str = if cfg!(windows) { "\\" } else { "/" };
 /// 版本 json 里 `natives.<key>` 的 key。
 pub const NATIVES_OS: &str = if cfg!(windows) { "windows" } else { "linux" };
 
+/// 版本 json `rules[].os.name` 的比较值。
+///
+/// 必须与 [`NATIVES_OS`] 同源。这两处一旦不一致，就会出现"`rules` 按 Windows
+/// 放行了库，解压 natives 时却去找 `natives/linux` 段"的自我矛盾 —— 结果是库
+/// 选错、natives 一个都解不出来，最后表现为 `UnsatisfiedLinkError` 或黑屏。
+pub const OS_NAME: &str = if cfg!(windows) { "windows" } else { "linux" };
+
+/// 版本 json `rules[].os.arch` 的比较值。
+///
+/// Mojang 的规则里只用 `x86` 表示 32 位、`arm64` 表示 ARM64；64 位 x86 在规则里
+/// 干脆不写 `arch`。所以这里**不能**填 `x86`，否则"仅 32 位可用"的库会被判成适用。
+pub const OS_ARCH: &str = if cfg!(target_arch = "x86_64") {
+    "x86_64"
+} else if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else {
+    "x86"
+};
+
 /// 起子进程时的平台收尾。
 ///
 /// Windows：`CREATE_NO_WINDOW` —— 父进程是 GUI 子系统，带出来的控制台会闪黑框。

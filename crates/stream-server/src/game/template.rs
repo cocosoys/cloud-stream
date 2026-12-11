@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::platform::{OS_ARCH, OS_NAME};
 use super::ArgToken;
 
 // ------------------------------------------------------------------ 占位符
@@ -114,10 +115,9 @@ impl Features {
     }
 }
 
-/// 我们只跑 Windows / x86_64。写成常量是为了让下面两处判据不会各写一个拼写错误。
-const OS_NAME: &str = "windows";
-const OS_ARCH: &str = "x86_64";
-
+/// 平台事实不在这里定义：`rules` 的判据必须与解压 natives 时用的 key 同源，
+/// 否则 Linux 构建会"按 Windows 选库、按 Linux 找 natives"，一个都对不上。
+/// 取值见 [`super::platform::OS_NAME`] / [`super::platform::OS_ARCH`]。
 fn rule_matches(rule: &Value, feat: Features) -> bool {
     if let Some(os) = rule.get("os") {
         if let Some(name) = os.get("name").and_then(Value::as_str) {
