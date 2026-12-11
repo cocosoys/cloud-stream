@@ -155,8 +155,7 @@ pub fn write(cfg: &Config, key: &str, value: &str) -> Result<Value, (u16, String
         return Err((400, format!("{key} 不是可编辑的配置键（见 configedit::KEYS）")));
     };
     match tier(spec.name) {
-        Tier::Derived => {
-            return Err((
+        Tier::Derived => {            return Err((
                 409,
                 format!(
                     "{} 由服务器派生（绑定时按服务器基址自动写入），手写会被下一次绑定覆盖；\
@@ -175,6 +174,21 @@ pub fn write(cfg: &Config, key: &str, value: &str) -> Result<Value, (u16, String
             ));
         }
         Tier::Restart => {}
+    }
+
+    // 脱敏占位符不是口令。
+    //
+    // 读接口把密钥回成 `***`（见 describe），浏览器/脚本读到后原样写回是很自然的一步
+    // —— 尤其界面上把它当"当前值"预填时。一旦写进去，这台机器就再也不接受原来的口令，
+    // 只能上机改文件。这一行是那道最后防线，命令行与网页共用。
+    if SECRETS.contains(&spec.name) && value.trim() == "***" {
+        return Err((
+            400,
+            format!(
+                "{} 是密钥类：*** 只是脱敏占位符，不是口令。要换口令请用绑定流程或 --ops 命令行",
+                spec.name
+            ),
+        ));
     }
 
     let text_value = configedit::format_value(spec, value).map_err(|e| (400, e))?;
@@ -289,5 +303,17 @@ mod tests {
         let auth = keys.iter().find(|k| k["name"] == "auth_token").unwrap();
         assert_eq!(auth["value"], json!("已设置"));
         assert_eq!(auth["secret"], json!(true));
+    }
+
+    #[test]
+    fn mask_placeholder_is_never_written_as_a_secret() {
+        // 读接口把口令回成 ***，界面预填后原样保存是极易发生的一步。
+        // 写进去就等于把这台机器的口令改成三个星号 —— 只能上机救。
+        let cfg = crate::config::Config::default();
+        let (status, msg) = write(&cfg, "auth_token", "***").unwrap_err();
+        assert_eq!(status, 400, "{msg}");
+        assert!(msg.contains("占位符"), "{msg}");
+        let (status, _) = write(&cfg, "mc_report_key", "***").unwrap_err();
+        assert_eq!(status, 400);
     }
 }
