@@ -50,6 +50,7 @@ mod focus;
 mod java;
 mod natives;
 mod platform;
+pub mod provision;
 mod template;
 mod zipmin;
 

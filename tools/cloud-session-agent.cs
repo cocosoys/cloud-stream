@@ -184,8 +184,103 @@ public static class CloudSessionAgent
         }
     }
 
-    static string FindInstallRoot()
+    /** 从 <game_root>\clients 的**目录事实**补全 targetDir / version。
+
+        为什么 agent 要自己推：客户端是"丢进目录就完事"的资产，而 instances json
+        要人写。agent 若因为缺这两项就退出，就永远等不到那次投递 —— 投递走的是
+        agent 自己的 HTTP 口。规则与 stream-server 的 game::provision 完全一致：
+        clients 下只有一个目录就用它，versions 下只有一个目录就用它，都不确定时
+        按目录名当版本（历史约定，见下面 Main 里的注释）。 */
+    static void DeriveFromClientDirs()
     {
+        try
+        {
+            if (ClientDirName.Length == 0)
+            {
+                string clients = Path.Combine(GamesRoot, "clients");
+                if (Directory.Exists(clients))
+                {
+                    string[] dirs = Directory.GetDirectories(clients);
+                    if (dirs.Length == 1)
+                    {
+                        ClientDirName = Path.GetFileName(dirs[0]);
+                        Say("targetDir 未配置，clients/ 下只有一个客户端，直接用它：" + ClientDirName);
+                    }
+                    else
+                        Say("targetDir 仍未确定：clients/ 下有 " + dirs.Length
+                            + " 个目录，需要 ERP 下发 clientTargetDir 或命令行给 --target-dir");
+                }
+                else Say("targetDir 仍未确定：clients/ 还不存在（客户端尚未投放）");
+            }
+            if (ClientDirName.Length > 0 && Version.Length == 0)
+            {
+                string vs = Path.Combine(GamesRoot, "clients", ClientDirName, "versions");
+                if (Directory.Exists(vs))
+                {
+                    string[] dirs = Directory.GetDirectories(vs);
+                    if (dirs.Length == 1)
+                    {
+                        Version = Path.GetFileName(dirs[0]);
+                        Say("version 未配置，versions/ 下只有一个版本目录，直接用它：" + Version);
+                        return;
+                    }
+                }
+                Version = ClientDirName;
+                Say("version 未配置，按目录名当版本：" + Version);
+            }
+        }
+        catch (Exception e) { Say("推导客户端目录失败：" + e.Message); }
+    }
+
+    /** 投递完成后立刻落一份实例基线：让"客户端装好了、但还没人开过会话"这段时间
+        里，ERP 与自检也能看到一个真实存在的 instances\<id>.json。后续每次 Prepare
+        都会整份重写它，所以这里只需要最小的合法形状。 */
+    static void WriteInstanceBaseline()
+    {
+        if (ClientDirName.Length == 0 || Version.Length == 0) return;
+        try
+        {
+            string dir = Path.Combine(GamesRoot, "instances");
+            Directory.CreateDirectory(dir);
+            string json = "{\r\n"
+                + "  \"schema\": 1,\r\n"
+                + "  \"name\": \"bootstrap " + InstanceId + "\",\r\n"
+                + "  \"client_dir\": \"clients/" + ClientDirName + "\",\r\n"
+                + "  \"saves_dir\": \"saves/" + InstanceId + "\",\r\n"
+                + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": "
+                + (JavaPath.Length == 0 ? 0 : GuessJavaMajor(JavaPath)) + ", \"heap_mb\": 2048},\r\n"
+                + "  \"game\": {\"version\": \"" + Version + "\"},\r\n"
+                + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
+                + "}\r\n";
+            File.WriteAllText(Path.Combine(dir, InstanceId + ".json"), json, new UTF8Encoding(false));
+            Say("instance baseline written: instances\\" + InstanceId + ".json (client="
+                + ClientDirName + " version=" + Version + ")");
+        }
+        catch (Exception e) { Say("写实例基线失败：" + e.Message); }
+    }
+
+    /** 从 `<root>\state\binding.json` 读绑定时生成的口令。读不到就返回空串
+        （由调用方决定泼出去还是继续），任何异常都只记日志 —— 这个文件不存在
+        是完全正常的"还没绑过"状态。 */
+    static string BindingToken()
+    {
+        try
+        {
+            string file = Path.Combine(Root, "state", "binding.json");
+            if (!File.Exists(file)) return "";
+            string text = File.ReadAllText(file);
+            var m = Regex.Match(text, "\"token\"\\s*:\\s*\"([^\"]+)\"");
+            if (m.Success)
+            {
+                Say("口令取自 state\\binding.json（stream-config.toml 没有 auth_token）");
+                return m.Groups[1].Value.Trim();
+            }
+        }
+        catch (Exception e) { Say("读 state\\binding.json 失败：" + e.Message); }
+        return "";
+    }
+
+    static string FindInstallRoot()    {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         string dir = baseDir;
         for (int i = 0; i < 4 && !string.IsNullOrEmpty(dir); i++)
@@ -245,25 +340,31 @@ public static class CloudSessionAgent
         // 两份真相（cmd 参数 + 配置）一旦漂移，就会出现"配置说 1.20.1、实际起 1.12.2"的怪状。
         if (cliTarget.Length == 0 || cliVersion.Length == 0 || cliJava.Length == 0)
             DeriveFromInstance(cliTarget.Length > 0, cliVersion.Length > 0, cliJava.Length > 0);
+        // 实例文件也读不出东西时，再看目录事实：clients/ 里有什么就是什么。
+        DeriveFromClientDirs();
 
-        // 派生之后仍为空，就是"配置不全"。这三种情况继续跑下去的结局都一样：
-        // 进程活着，但每次 prepare 都起错东西。宁可在这里退出 —— agent 由计划任务
-        // 拉起，退出会在 agent.log 留一行能直接照做的原因。
+        // 这里以前是 fail-fast：没有 game_instance 就 return 2。它保护了"别起错客户端"，
+        // 代价是**全新机器永远起不来**：agent 由计划任务拉起，退出后就没人投客户端；
+        // 没有客户端就没有实例文件；于是永远没有 game_instance —— 一个死循环。
+        // 现在缺省落到 "default"（与 stream-server 的 Config::default().game_instance
+        // 同一个值），并把"这是缺省值"写进日志：ERP 一投客户端，Prepare 就会写出
+        // instances\default.json，从那一刻起配置是真实的。
         if (InstanceId.Length == 0)
         {
-            Say("game_instance 未配置：请在 stream-config.toml 里写 game_instance = \"<实例 id>\""
-                + "（对应 <game_root>\\instances\\<id>.json）。agent 退出。");
-            return 2;
+            InstanceId = "default";
+            Say("game_instance 未配置，暂用缺省实例 id \"default\"（ERP 下发客户端后会自动写出"
+                + " instances\\default.json；要固定名字请在 stream-config.toml 写 game_instance）");
         }
         // 版本目录名与客户端目录同名的约定：clients\<ver>\versions\<ver>\，
         // 实例 json 没写 game.version 时就用目录名，不另编一个版本号。
         if (Version.Length == 0 && ClientDirName.Length > 0) Version = ClientDirName;
-        if (ClientDirName.Length == 0 || Version.Length == 0)
-        {
-            Say("无法确定客户端版本：instances\\" + InstanceId + ".json 缺 client_dir / game.version，"
-                + "启动参数也没给 --target-dir/--version。agent 退出。");
-            return 2;
-        }
+        // 客户端还没投放：**不退出**。服务照常起来，/session/prepare 回 503 说明
+        // "客户端未就绪" —— 这正是投递的入口（/client/redeploy 走 agent 自己的端口），
+        // 退出了就没有这个入口，只能 ssh 上去拷文件。
+        bool clientReady = ClientDirName.Length > 0 && Version.Length > 0;
+        if (!clientReady)
+            Say("客户端尚未就绪（targetDir='" + ClientDirName + "' version='" + Version
+                + "'）：agent 继续运行，/session/prepare 会返回 503，直到通过 /client/redeploy 投放客户端");
         // 安装布局约定：安装包不带 JDK，但允许管理员把一份 8 放在 <root>\tools\jdk8。
         // 只有真的存在才用它；不存在就留空，让 stream-server 按版本 json 自己挑。
         if (JavaPath.Length == 0)
@@ -274,6 +375,14 @@ public static class CloudSessionAgent
         if (ServerHost.Length == 0 || ServerPort <= 0)
             Say("警告：还不知道要连哪台游戏服（stream-config.toml 无 mc_report_url，也未给"
                 + " --server-host/--server-port）。/session/prepare 会一直拒绝，直到 ERP 在请求里带 gameServer。");
+        // 口令：配置里没写、命令行也没给时，读 stream-server 的那份绑定口令。
+        //
+        // 为什么不是"没口令就退出"：本机口令的唯一真相是 `state\binding.json`
+        // （stream-server 首次绑定时生成，明确**不写回配置文件** —— 见它与
+        // binding.rs 的注释）。agent 若只看 stream-config.toml，就会在一台已经
+        // 绑好、一切正常的机器上认定"没有口令"然后退出。读同一个文件才是同一个
+        // 真相；`auth_token` 显式写了就还是它优先（多租户/手写口令的场合）。
+        if (CloudKey.Trim().Length == 0) CloudKey = BindingToken();
         if (CloudKey.Trim().Length == 0)
         {
             Say("auth_token 为空：请先启动 stream-server 让它生成口令，或用 --key 指定与 WebGame cloud-key 相同的值。");
@@ -617,6 +726,11 @@ public static class CloudSessionAgent
             SetProgress("downloading", 0, 0, "");
             int files = Redeploy(url, sha, version);
             lock (UpdateLock) { UpFinishedAt = NowSec(); }
+            // 投递成功后立刻把"目录事实"收成配置并落一份实例基线：状态从
+            // downloading 直接跳到可以开会话，中间不留一段"客户端在、实例不在"
+            // 的窗口（自检和 ERP 都会去读那个文件）。
+            DeriveFromClientDirs();
+            WriteInstanceBaseline();
             SetProgress("done", UpBytes, UpTotal, "");
             Say("redeploy done: version=" + version + " files=" + files);
         }
@@ -909,8 +1023,11 @@ public static class CloudSessionAgent
         }
         if (ClientDirName.Length == 0 && pkgTarget.Length == 0)
         {
-            Respond(ctx, 500, "{\"ok\":false,\"error\":\"no client target dir: 实例 json 缺 client_dir，"
-                + "且本次请求未带 clientTargetDir\"}");
+            // 503 而不是 500：这不是"请求错了"，是"这台云机还没装客户端"。
+            // 两者的处理方式完全不同 —— 后者要做的是投递（/client/redeploy，
+            // 走同一个端口），而不是去改调用方。
+            Respond(ctx, 503, "{\"ok\":false,\"error\":\"client not ready: 这台云机还没有客户端\","
+                + "\"hint\":\"/client/redeploy 投放客户端（或 ERP 下发），或在请求里带 clientTargetDir\"}");
             return;
         }
         if (pkgTarget.Length > 0 && !Regex.IsMatch(pkgTarget, "^[A-Za-z0-9._-]{1,64}$"))
@@ -950,6 +1067,8 @@ public static class CloudSessionAgent
             if (UpRunning)
             { Respond(ctx, 409, "{\"ok\":false,\"error\":\"updating\",\"state\":\"" + UpState + "\"}"); return; }
             if (!dry && pkgTarget.Length > 0) ClientDirName = pkgTarget;
+            // 版本仍空则按"目录名即版本"补齐：ERP 只下发目录时也能起来。
+            if (!dry && Version.Length == 0 && ClientDirName.Length > 0) Version = ClientDirName;
             string localVersion = LocalVersion();
             string localSha = LocalSha();
             bool versionMismatch = wantVersion.Length > 0 && wantVersion != localVersion;

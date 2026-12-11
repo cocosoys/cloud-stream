@@ -715,6 +715,26 @@ where
             return Ok(());
         }
 
+        // 只读的两条运维动作允许 GET：`ops/config`（这台机器到底在跑什么配置）
+        // 与 `ops/upgrade`（有没有待生效的包）都是**幂等读**，用一个 GET 去探测
+        // 是运维的本能，也是 ERP 面板最自然的做法。除此之外的 Control 动作一律
+        // 保持 POST-only —— 一个 GET 不该改变世界。
+        crate::http::Route::Control { action }
+            if action == "ops/config" || action == "ops/upgrade" =>
+        {
+            crate::http::health::handle_control(
+                &mut stream,
+                &action,
+                &[],
+                &registry,
+                &pipelines,
+                &cfg,
+                game.as_ref(),
+            )
+            .await?;
+            return Ok(());
+        }
+
         // The control surface is POST-only; a GET is a method mismatch.
         crate::http::Route::Control { .. } => {
             write_http(

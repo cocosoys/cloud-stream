@@ -574,6 +574,10 @@ fn finish(opts: &Opts) -> i32 {
         }
     }
 
+    // 装完就是最该自检的时刻：配置刚铺好、任务刚起来，任何"该写的没写"都能在
+    // 同一次安装里被看见，而不是等到 ERP 里点了启动没反应再回来翻日志。
+    run_selfcheck(&target, &report);
+
     // 上一轮"改名让路"留下的旧 exe，到这里才删得掉（进程已经换过一茬）。
     // 不删的后果是每台就地升级过的机器都多躺一个 20 MB 的 `*.old`，而且没有
     // 任何地方会提示它在那儿 —— 见 `pack::sweep_old_copies`。
@@ -1243,6 +1247,44 @@ fn elevate(target: &Path, account: Option<&str>, task: &str) -> Result<(), sys::
     // 失败值原样交给调用方：这里只关心"是不是用户拒了"，其余都是 ShellExecute
     // 的错误码，而那个码比任何转述都有用。
     sys::elevate_raw(&params, target)
+}
+
+/// 跑一遍 `stream-server.exe --selfcheck`，把逐项 PASS/WARN/FAIL 抄进安装报告。
+///
+/// 为什么不在这里自己判：判定口径只能有一份。安装器再抄一遍"什么算装好了"，
+/// 就是第二个 `open-inbound.cmd`（那个脚本当年正是靠"40000-40049 必须和配置默认
+/// 值保持同步"这句注释活着的）。这里只负责**调用和抄写**。
+///
+/// 自检失败不改变安装结论：推流本身可能完全正常，只是这台机器还没配好游戏实例。
+/// 所以用 `[warn]`，把"谁该补"留给自检自己那几行字去说。
+fn run_selfcheck(target: &Path, report: &Report) {
+    let exe = target.join("stream-server.exe");
+    if !exe.exists() {
+        report.note(&format!("  [warn] 包内没有 {}，跳过自检", exe.display()));
+        return;
+    }
+    let cfg = target.join("stream-config.toml");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--selfcheck").arg(format!("--config={}", cfg.display()));
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    report.note("[5/5] 自检（stream-server --selfcheck）");
+    match cmd.output() {
+        Err(err) => report.note(&format!("  [warn] 自检跑不起来：{err}")),
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            let mut lines = 0;
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                report.note(&format!("  {line}"));
+                lines += 1;
+            }
+            if lines == 0 {
+                report.note("  [warn] 自检没有任何输出（退出码见下）");
+            }
+            if !out.status.success() {
+                report.note("  [warn] 自检有 FAIL 项：上面每条都写了“谁该补”，补齐后重跑本命令即可");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

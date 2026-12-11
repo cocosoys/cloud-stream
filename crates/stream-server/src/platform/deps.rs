@@ -331,6 +331,10 @@ pub fn check(exe: &Path) -> Result<Report, String> {
 mod tests {
     use super::*;
 
+    /// 这个模块整个是 Linux 依赖解析（`ldd`/ELF 那一套），它的"拿自己当样本"用例
+    /// 在 Windows 上必然红：测试二进制是 PE，不是 ELF64。以前它就这么红着，等于
+    /// 让回归基线里长期挂一个已知失败 —— 而"已知失败"会让真正的新失败被忽略。
+    #[cfg(target_os = "linux")]
     #[test]
     fn parses_own_exe() {
         // 测试二进制本身就是个 ELF，能读出至少 libc 一条。

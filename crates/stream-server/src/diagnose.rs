@@ -48,8 +48,9 @@ const FACTS_FILE: &str = "cloud-stream-facts.txt";
 /// 日志拖尾的行数。旧脚本是 40，够看出"启动到哪一步"而不用整份回传。
 const LOG_TAIL: usize = 40;
 
-/// 任务名。安装器建的那个。
-const TASK_NAME: &str = "MCStreamSrv";
+/// 任务名。安装器建的那个 —— **不在这里写值**：它同时被 `selfcheck` 判定和安装器
+/// 收尾使用，抄一份就等于埋一次"改名后诊断永假"的坑（见 `tasks` 模块文档）。
+const TASK_NAME: &str = crate::tasks::TASK_SERVER;
 
 /// 服务自己的日志。第 6 节拖尾、第 10 节筛指针记录，读的是同一份，所以名字
 /// 只在这里出现一次。

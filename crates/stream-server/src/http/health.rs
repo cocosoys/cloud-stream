@@ -1173,6 +1173,23 @@ where
     if action.starts_with("binding/") {
         return handle_binding(stream, action, body, cfg).await;
     }
+    // 运维面：配置读写与二进制升级。
+    //
+    // 为什么和 `game/` 分家而不是塞进去：这两件事在一台**没开游戏托管**的
+    // 云机上照样要做（先配好、再开托管），挂到 `game` 下面会让"游戏没启用"
+    // 顺手把所有运维口子一起 404 掉。
+    //
+    // `handle_control` 拿不到 HTTP method（路由把 `/api/v1/control/<rest>` 整段
+    // 交给这里），所以读写用动作名分开：`ops/config` 读，`ops/config/set` 写。
+    if action.starts_with("ops/") {
+        return handle_ops(stream, action, body, cfg).await;
+    }
+    // 实例自举：`clients\` 里已经有客户端、但 `instances\<id>.json` 还没写时，
+    // 让这家务活由服务自己干（详见 `game::provision`）。放在 `game/` 的 404 门
+    // 之前，是因为它只用 `cfg.game_root` 推目录，不需要 GameHost 起来。
+    if action == "game/instance/bootstrap" {
+        return handle_instance_bootstrap(stream, body, cfg, game.is_some()).await;
+    }
     // 游戏托管：三个动作。
     //
     // 没启用时统一 404（而不是 200 + `state=stopped`）：一个不做游戏托管的部署
@@ -1732,6 +1749,211 @@ where
         body.as_bytes(),
     )
     .await
+}
+
+/// 运维面：配置读写 + 二进制升级暂存。
+///
+/// 读写共用一条路由（`handle_control` 没有 method 参数），所以动作名区分：
+/// `ops/config` 读、`ops/config/set` 写、`ops/upgrade` 读、`ops/upgrade/stage` 写。
+/// 这条约定写在这里而不是散在各处 —— 一个动作名既是权限点也是路径，混着来最容易
+/// 出现"只读的东西被 POST 走了"。
+async fn handle_ops<S>(
+    stream: &mut S,
+    action: &str,
+    body: &[u8],
+    cfg: &Config,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    match action {
+        "ops/config" => {
+            let described = crate::configapi::describe(cfg);
+            let keys = described
+                .get("keys")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            json_reply(
+                stream,
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "config": described,
+                    // 分组是给人看的：ERP 侧"哪些能点"不该由前端再猜一遍档位。
+                    "groups": crate::configapi::groups(&keys),
+                }),
+            )
+            .await
+        }
+        "ops/config/set" => {
+            let Some(doc) = parsed else {
+                return json_reply(stream, 400, "Bad Request", json!({
+                    "ok": false,
+                    "error": "请求体不是 JSON，需要 {\"key\":..,\"value\":..}",
+                }))
+                .await;
+            };
+            let key = doc.get("key").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            // value 允许三种 JSON 形态（字符串/数字/布尔）：ERP 表单按控件类型发，
+            // 逼它统一成字符串只是把类型转换推给前端，而 TOML 的引号规则在这里。
+            let value = match doc.get("value") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if other.is_number() || other.is_boolean() => {
+                    other.to_string().trim_matches('"').to_owned()
+                }
+                _ => {
+                    return json_reply(stream, 400, "Bad Request", json!({
+                        "ok": false,
+                        "error": "缺少 value（字符串/数字/布尔）",
+                    }))
+                    .await
+                }
+            };
+            match crate::configapi::write(cfg, &key, &value) {
+                Ok(out) => json_reply(stream, 200, "OK", out).await,
+                Err((code, message)) => json_reply(stream, code, status_text(code), json!({
+                    "ok": false,
+                    "key": key,
+                    "error": message,
+                }))
+                .await,
+            }
+        }
+        "ops/upgrade" => {
+            json_reply(stream, 200, "OK", crate::upgrade::status()).await
+        }
+        "ops/upgrade/stage" => {
+            let Some(doc) = parsed else {
+                return json_reply(stream, 400, "Bad Request", json!({
+                    "ok": false,
+                    "error": "请求体不是 JSON，需要 {\"url\":..,\"sha256\":..,\"version\":..}",
+                }))
+                .await;
+            };
+            let field = |name: &str| {
+                doc.get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let (url, sha256, version) = (field("url"), field("sha256"), field("version"));
+            if url.is_empty() {
+                return json_reply(stream, 400, "Bad Request", json!({
+                    "ok": false,
+                    "error": "缺少 url（http:// 直链）",
+                }))
+                .await;
+            }
+            // 下载是阻塞 IO，且可能要几十秒：挪出 reactor，否则这段时间整台云机的
+            // 所有控制端点（包括"取消/停机"）都被一起卡住。
+            let outcome = tokio::task::spawn_blocking(move || crate::upgrade::stage(&url, &sha256, &version))
+                .await
+                .unwrap_or_else(|join| Err((500, format!("升级下载任务失败：{join}"))));
+            match outcome {
+                Ok(out) => json_reply(stream, 202, "Accepted", out).await,
+                Err((code, message)) => json_reply(stream, code, status_text(code), json!({
+                    "ok": false,
+                    "error": message,
+                }))
+                .await,
+            }
+        }
+        _ => {
+            json_reply(stream, 404, "Not Found", json!({
+                "ok": false,
+                "action": action,
+                "error": "未知的运维动作；可用：ops/config、ops/config/set、ops/upgrade、ops/upgrade/stage",
+            }))
+            .await
+        }
+    }
+}
+
+/// 实例自举：`clients\` 里有客户端但 `instances\<id>.json` 还没有时补齐。
+///
+/// 放在 `game/` 的 404 门之前，因为它只需要 `cfg.game_root` 去推目录，不要求
+/// 这台机器已经开了游戏托管 —— "先配好、再开托管"才是最自然的顺序。
+async fn handle_instance_bootstrap<S>(
+    stream: &mut S,
+    body: &[u8],
+    cfg: &Config,
+    host_ready: bool,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let doc: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let id = doc
+        .get("instance")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        // 与 `Config::default().game_instance` 同一个缺省：ERP 不提就落到它头上。
+        .unwrap_or_else(|| cfg.game_instance.clone());
+    let client = doc
+        .get("client")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // `Paths::resolve` 只读 `game_root`，但签名要整个 `Config`；`spawn_blocking`
+    // 需要 `'static`，所以把配置整份复制进去（它很小），而不是去改既有契约。
+    let paths_cfg = cfg.clone();
+    let task_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let paths = crate::game::Paths::resolve(&paths_cfg)?;
+        crate::game::provision::ensure_instance(&paths, &task_id, client.as_deref())
+    })
+    .await
+    .unwrap_or_else(|join| Err(format!("自举任务失败：{join}")));
+
+    match result {
+        Ok((spec, boot)) => {
+            // 托管对象是**启动时**按实例构造的（`GameHost::new`）。所以：
+            // - 托管在跑（实例当初就读得到）→ `start()` 每次都会重读实例，新文件立刻生效；
+            // - 托管没起来（当初实例缺失）→ 现在只是把文件补上了，`/game/*` 仍然是
+            //   404，必须重启一次让托管重新构造。这一条必须回给调用方，否则 ERP 会
+            //   以为"自举成功 = 现在能开游戏"，然后在点启动时看到没反应。
+            json_reply(stream, 200, "OK", json!({
+                "ok": true,
+                "created": boot.is_some(),
+                "path": boot.as_ref().map(|b| b.path.display().to_string()),
+                "derived_from": boot.as_ref().map(|b| b.derived_from.clone()),
+                "restart_required": !host_ready,
+                "note": if host_ready {
+                    "游戏托管已在运行：每次 game/start 都会重读实例，新文件立刻生效"
+                } else {
+                    "实例已写盘，但游戏托管没起来（启动时实例缺失）；重启服务后 /game/* 才可用"
+                },
+                "instance": serde_json::to_value(&spec).unwrap_or(Value::Null),
+            }))
+            .await
+        }
+        Err(message) => json_reply(stream, 409, "Conflict", json!({
+            "ok": false,
+            "instance": id,
+            "error": message,
+        }))
+        .await,
+    }
+}
+
+fn status_text(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        502 => "Bad Gateway",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
 }
 
 #[cfg(test)]

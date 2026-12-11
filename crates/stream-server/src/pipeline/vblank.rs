@@ -173,7 +173,17 @@ mod tests {
 
     #[test]
     fn rate_is_clamped() {
-        assert_eq!(hz_from_window(1, 5.0), Some(MIN_HZ));
+        // 下限那一条以前写的是 `hz_from_window(1, 5.0) == Some(MIN_HZ)`，但 1 帧 /
+        // 5 秒 = 0.2 Hz，四舍五入是 0 —— 实现按"这个窗口没有可用读数"返回 `None`
+        // （调用方保持上一次的值，而不是往 xprop 里写 0）。**实现是对的，断言是
+        // 旧的**：`(hz as u32)` 恒 >= 1 之后 MIN 这个钳位本来就永远不会触发。
+        // 顺手把它留下来当"回归基线里不该有红灯"的证明。
+        assert_eq!(hz_from_window(1, 5.0), None);
+
+        // 真正的钳位只有上限有作用。
         assert_eq!(hz_from_window(5000, 5.0), Some(MAX_HZ));
+
+        // 边界：刚好 1 Hz 时不该被钳掉。
+        assert_eq!(hz_from_window(1, 1.0), Some(MIN_HZ));
     }
 }

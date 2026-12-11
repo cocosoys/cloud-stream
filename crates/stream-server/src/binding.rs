@@ -426,6 +426,10 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
                 }
                 let same = guard.clone();
                 drop(guard);
+                // 幂等也要补派生键：升级前就绑好的机器（`mc_report_url` 还是模板里
+                // 那个旧地址、或压根没写）只能靠"再点一次绑定"被治好。少了这一行，
+                // 存量机器永远不会自动纠正，而它们看起来一切正常。
+                apply_server_defaults(&server, cfg.config_source.clone());
                 // 幂等这一次也要重新拉一遍配置：这是 ERP「保存配置」唯一能用
                 // 的推动方式（保存只写台账，云机不会自己轮询）。少了这一步，
                 // 界面上写着"云机下次拉取生效"，而"下次"只发生在重新绑定或
@@ -478,6 +482,13 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
     // 必须和"这次启动读的是哪一份"是同一个答案 —— 用 `--config` 部署时尤其
     // 如此，否则会写到一个没人读的默认路径上，且看起来一切正常。
     let target = cfg.config_source.clone();
+    // 绑定的那一刻，是全流程里唯一"知道这台机器归哪台服"的时刻 —— 由服务器基址
+    // 派生的键就在这里落盘，模板里从此不必写死任何一台服的地址。
+    //
+    // 必须在这里**同步**做完，不能挪进下面的线程：`pull_profile` 稍后会对同一份
+    // 文件做读-改-写，两个写者交错会互相覆盖（那个 bug 的表现是"上报地址偶尔
+    // 变回默认值"，只在绑定的那一瞬间复现）。
+    apply_server_defaults(&server, target.clone());
     // 回调与拉配置都在后台：绑定的"成立"以本地状态为准，网络慢不能把端点拖住。
     std::thread::spawn(move || {
         let body = json!({
@@ -591,6 +602,87 @@ fn profile_target() -> Option<PathBuf> {
     })
 }
 
+/// 绑定时把"由服务器基址派生"的键写进配置。
+///
+/// 只碰两个键，且两个键的策略**不同**（这个差别是刻意的）：
+///
+/// - `mc_report_url`：**总是**重写成 `<server>/api/plugins/WebGame/cloud/report`。
+///   绑定的语义就是"这台机器归这台服"，上报地址跟着归属走。旧值不同时留一行
+///   info —— 那是运维唯一能看到"它被改过"的地方。
+/// - `mc_report`：**只在文件里没有这个键时**补 `true`。管理员显式写了 `false`
+///   表示"我就是要它不上报"，那是有意的选择，不该被一次绑定覆盖掉。
+///
+/// 失败只记 `sync_error` 并继续：绑定的"成立"以本地状态为准，配置写不进去不该
+/// 让一次绑定整体失败（与 [`pull_profile`] 同一个口径）。
+fn apply_server_defaults(server: &str, target: Option<PathBuf>) {
+    let path = match target.or_else(profile_target) {
+        Some(p) => p,
+        None => {
+            log::warn!("binding: 找不到配置文件，跳过上报地址派生");
+            return;
+        }
+    };
+    let doc = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            log::warn!("binding: 读不出 {}（{err}），跳过上报地址派生", path.display());
+            return;
+        }
+    };
+
+    let url = format!("{}{CLOUD_BASE}/report", server.trim_end_matches('/'));
+    let before = crate::configedit::raw_value(&doc, "mc_report_url");
+    // 值必须交给 `format_value` 转成 TOML 字面量：`set` 只负责替换/追加那一行，
+    // 不负责加引号。直接传裸 URL 会写出 `mc_report_url = http://...`，于是紧接着
+    // 的 `validate` 报"第 N 行 invalid string"，整个派生静默失败（真机踩到过）。
+    let url_toml = match toml_value("mc_report_url", &url) {
+        Ok(v) => v,
+        Err(err) => {
+            log::warn!("binding: {err}");
+            record_error(Some(err));
+            return;
+        }
+    };
+    let mut next = crate::configedit::set(&doc, "mc_report_url", &url_toml);
+    if crate::configedit::raw_value(&next, "mc_report").is_none() {
+        let flag = toml_value("mc_report", "true").unwrap_or_else(|_| "true".to_owned());
+        next = crate::configedit::set(&next, "mc_report", &flag);
+        log::info!("binding: 配置里没有 mc_report，补成 true（否则 ERP 看不到会话状态）");
+    }
+    if next == doc {
+        log::debug!("binding: 上报地址已是 {url}，无需改写");
+        return;
+    }
+    if let Err(err) = crate::configedit::validate(&next) {
+        let msg = format!("派生上报地址后配置校验失败：{err}");
+        log::warn!("binding: {msg}");
+        record_error(Some(msg));
+        return;
+    }
+    match crate::configedit::write_atomic(&path, &next) {
+        Ok(()) => log::info!(
+            "binding: 上报地址已改为 {url}（原值 {}）",
+            before.unwrap_or_else(|| "未写".to_owned())
+        ),
+        Err(err) => {
+            let msg = format!("写上报地址失败：{err}");
+            log::warn!("binding: {msg}");
+            record_error(Some(msg));
+        }
+    }
+}
+
+/// 把一个原始值变成 TOML 里的字面量（文本加单引号、布尔保持裸 `true`）。
+///
+/// `configedit::set` 只做"替换这一行/追加这一行"，不碰值的形态；形态由
+/// [`crate::configedit::format_value`] 决定。任何写配置的地方都必须走它，
+/// 否则写出来的是一份"文本上像 TOML、解析起来不是"的文件。
+fn toml_value(key: &str, raw: &str) -> Result<String, String> {
+    let key = crate::configedit::find(key)
+        .ok_or_else(|| format!("configedit::KEYS 里没有 {key}，无法安全写入"))?;
+    crate::configedit::format_value(key, raw)
+}
+
 /// 从游戏服拉整份配置并按白名单应用到本机。
 ///
 /// 失败只写日志和 `sync_error`，**不回滚已生效的配置**：上一版是能跑的，为了
@@ -639,6 +731,16 @@ fn pull_profile(server: &str, token: &str, address: &str, target: Option<PathBuf
     };
     let revision = root.get("revision").and_then(Value::as_u64);
 
+    // 空 config 不是失败：ERP 里这台设备刚建好、还没有人保存过参数，本机保持
+    // 现状才是对的。以前这里会走到下面 `applied == 0` 的分支，把"还没有配置"
+    // 记成 `sync_error: 下发配置里没有任何可应用的键` —— 于是每台刚绑好的机器
+    // 都顶着一行红字，而它什么都没做错。
+    if config.is_empty() {
+        log::info!("binding: 服务器上还没有保存过配置（config 为空），本机保持现状");
+        record_error(None);
+        return;
+    }
+
     let Some(path) = target.or_else(profile_target) else {
         let msg = "找不到配置文件，无法应用下发配置".to_owned();
         log::warn!("binding: {msg}");
@@ -662,9 +764,21 @@ fn pull_profile(server: &str, token: &str, address: &str, target: Option<PathBuf
             skipped.push(key);
             continue;
         }
-        let Some(text_value) = scalar(value) else {
+        let Some(raw) = scalar(value) else {
             skipped.push(key);
             continue;
+        };
+        // 形态必须按 `configedit::KEYS` 那张表转成 TOML 字面量：JSON 里的
+        // `"vp9"` 到这里是裸 `vp9`，直接写进去等于把字符串写成标识符，下一次
+        // `validate` 会把**整份**下发配置判死（表现是"下发成功但配置没变"）。
+        // 以前这里只做了 `scalar()`，等于把这一层校验让给了下游的解析器。
+        let text_value = match toml_value(key, &raw) {
+            Ok(v) => v,
+            Err(err) => {
+                log::info!("binding: 下发键 {key} 的值不接受（{err}），跳过");
+                skipped.push(key);
+                continue;
+            }
         };
         // `set` 会做类型/枚举校验（`configedit::find` 里那张表），非法值原样写
         // 进去会被 `validate` 挡在落盘之前 —— 两道检查是有意的：一道在改，一道
@@ -843,6 +957,25 @@ mod tests {
         assert_eq!(normalize("http://10.0.0.2:25574/").unwrap(), "http://10.0.0.2:25574");
         assert!(normalize("https://a.example").is_err());
         assert!(normalize("  ").is_err());
+    }
+
+    /// 写配置的值必须过 `format_value`：文本要带单引号，布尔要裸 `true`。
+    ///
+    /// 这条用例钉的是真机上踩到的那个坑 —— 绑定时把裸 URL 交给 `set`，写出
+    /// `mc_report_url = http://...`，紧接着 `validate` 报"invalid string"，
+    /// 于是"绑定即派生上报地址"整条静默失效，而日志之外看不出任何异常。
+    #[test]
+    fn toml_value_formats_by_key_kind() {
+        assert_eq!(
+            toml_value("mc_report_url", "http://192.168.59.129:25574/x").unwrap(),
+            "'http://192.168.59.129:25574/x'"
+        );
+        assert_eq!(toml_value("mc_report", "true").unwrap(), "true");
+        assert_eq!(toml_value("fps", "30").unwrap(), "30");
+        // 表里没有的键一律拒绝，而不是写一行没人认识的 TOML 进去。
+        assert!(toml_value("no_such_key", "x").is_err());
+        // 文本里带单引号写不进 TOML 的单引号字符串，必须报错而不是写坏。
+        assert!(toml_value("mc_report_url", "http://a/it's").is_err());
     }
 
     #[test]

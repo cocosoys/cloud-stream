@@ -96,6 +96,12 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(code) = crate::diagnose::try_run(&argv) {
         std::process::exit(code);
     }
+    // `--selfcheck`：只回 PASS/WARN/FAIL 与"谁该补"。和 `--diagnose` 一样要读配置、
+    // 但**不**经过 `Config::parse` —— 它最该被调用的时刻（刚装完 / 配置刚改坏）
+    // 正是 `parse` 会 `exit(2)` 的时刻。
+    if let Some(code) = crate::selfcheck::try_run(&argv) {
+        std::process::exit(code);
+    }
     // `--probe` 必须排在 `--run` 前面：展开 `--run` 时会 spawn 一个探测进程，
     // 而那个进程进来的参数就是 `--probe ...`。两者不会同时出现在一条命令行上，
     // 但这个顺序让“探测进程自己再去展开一次 --run”这种事不可能发生。
@@ -308,6 +314,17 @@ pub async fn run() -> anyhow::Result<()> {
     match cfg.config_source.as_deref() {
         Some(path) => log::info!("config: loaded {}", path.display()),
         None => log::info!("config: no config.toml found, using defaults + command line"),
+    }
+
+    // 升级换面：**必须在任何端口绑定/任务自愈之前**，也就是在"这台机器开始
+    // 对外服务"之前把文件换好。
+    //
+    // 之所以放在 logger 之后而不是更早：换面的结果（成功、回滚、校验失败）是
+    // 事后唯一能查的线索，而那时 logger 还不存在。放在这里，日志一定留得下。
+    // 换面只改磁盘上的 exe，本进程继续跑旧 image —— 所以这一步对正在启动的
+    // 这次会话完全无害，重不重启由运维决定（见 `upgrade` 模块文档）。
+    if let Some(note) = crate::upgrade::apply_pending() {
+        log::warn!("upgrade: {note}");
     }
 
     // Linux 显示服务器：先查环境，再决定"用外面那个 / 自己起一个 / 报不合格"。

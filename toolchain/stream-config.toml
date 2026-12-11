@@ -39,8 +39,9 @@ dist = 'selkies-web'
 width = 1920
 height = 1080
 # fps: 编码是 CPU 干的。核显/虚拟机宿主上 15–30 更稳，实体机 60。
-# 模板写 60 是"实体机默认"；VMware 虚拟显卡的站点（如 192.168.59.128）实际用 30，
-# 这是<b>站点差异</b>，不是模板错了 —— 换机器时按硬件改这一行。
+# 模板写 60 是"实体机默认"；虚拟显卡（VMware SVGA、Hyper-V 基本显示适配器）
+# 实际用 30 —— 这是<b>站点差异</b>，不是模板错了。换机器时按硬件改这一行，
+# 不要指望模板里的数字正好适合你这台。
 fps = 60
 # bitrate: 单位 kbps。1080p60 用 2500–4000；1080p30 用 2000–3000。
 bitrate = 2500
@@ -130,8 +131,13 @@ tls_key = 'key.pem'
 # 打开后：启动完成 / 每次心跳都会 POST 到 mc_report_url，让插件知道"我在线、版本多少"。
 # 不上报也能被插件的探针发现（插件会轮询 /health），但"版本/延迟"这类字段只有上报才有。
 # 键用空串 = 用命令行 --mc-report-key；两者都没有时退回 config 里的 auth_token。
+#
+# mc_report_url **故意不在模板里**：它是"这台机器归哪台服"的直接函数，模板一旦
+# 写死，新机器装完就会往别人的服上报（历史事故：模板里写死过某一台测试服的地址，
+# 于是每台新装的机器都把心跳打给了那台）。绑定成功时 stream-server 会按
+# `<服务器基址>/api/plugins/WebGame/cloud/report` 自动写入这个键。
 mc_report = true
-mc_report_url = 'http://192.168.59.129:25574/api/plugins/WebGame/cloud/report'
+# mc_report_url = 'http://<你的游戏服>:<端口>/api/plugins/WebGame/cloud/report'
 mc_report_key = ''
 # 云机有多张网卡时，强制指定上报里的 ip（空 = 按连接来源自动取）
 mc_report_ip = ''
@@ -139,8 +145,12 @@ mc_report_ip = ''
 # ---------- 游戏托管 ----------
 # game = true 才启用 /api/control/game/*（WebGame 插件就是靠这几个接口起停 JVM）。
 # game_instance 对应 <game_root>\instances\<实例名>.json，与插件 cloud-clients.yml 里的实例名一致。
+#
+# game_instance **故意不在模板里**：实例名是站点资产的命名（"哪个客户端给这台机用"），
+# 模板写死一个实验室名字，会让新机器去读一个不存在的实例文件，然后在 ERP 里表现成
+# "点了启动没反应"。留空的代价是 `--selfcheck` 直接 FAIL 并指出该谁补，比静默跑错好。
 game = true
-game_instance = 'mc-1.12.2'
+# game_instance = 'mc-1.12.2'
 # 相对路径按 exe 所在目录解析；空串 = exe 旁边的 games\。
 game_root = 'games'
 # 开机自启游戏（一般 false：由插件按会话起，避免一台机器上永远跑着一个没人玩的客户端）

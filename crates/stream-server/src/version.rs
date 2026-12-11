@@ -64,6 +64,19 @@ pub fn built_at_rfc3339() -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// 当前时刻，与 [`built_at_rfc3339`] 同一套格式（UTC、`Z` 结尾）。
+///
+/// 升级暂存、配置写入这类事件的"发生在什么时候"必须是**现在**，不是构建时间；
+/// 复用一个换算函数，避免为了几个时间戳引入日期库（理由见上一个函数）。
+pub fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 /// `/api/v1/version` 的响应体。
 ///
 /// 键名与 `manifest.json` 对齐（`commit` / `built_at`），这样更新器和部署脚本
