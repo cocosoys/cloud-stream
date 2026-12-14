@@ -398,6 +398,16 @@ pub struct Config {
     /// 某人从别的目录敲了一次 exe 就"找不到世界了"。
     pub game_root: Option<PathBuf>,
 
+    /// 客户端要连的 MC 端口。
+    ///
+    /// 绝大部分部署里游戏端口就是 `port`（平台页面与游戏同端口），所以默认 None = 沿用
+    /// `port`。但 HTTP-Over-MC 这类"Web 端口被插件占着"的平台（1.6.4：HTTP 25580、
+    /// 游戏 25574）必须分开写，否则 agent 拼出来的 `--port` 直指 Web 端口，客户端会
+    /// 一直 `Connecting to <host>, 25580` 进不去。
+    ///
+    /// `deny_unknown_fields` 让这个键必须显式声明——不然老配置里多写一行就会整体解析失败。
+    pub game_port: Option<u16>,
+
     /// 游戏托管：服务起来时顺手把游戏也拉起来。
     ///
     /// 默认关。默认开会让"只想看串流、不想动桌面"的部署凭空多一个全屏窗口，
@@ -563,6 +573,7 @@ impl Default for Config {
             game_enabled: false,
             game_instance: "default".to_owned(),
             game_root: None,
+            game_port: None,
             game_autostart: false,
             print_game: false,
             print_java: false,
@@ -977,6 +988,12 @@ impl Config {
                         } else {
                             cfg.game_instance = v.trim().to_owned();
                         }
+                    }
+                }
+                // 只影响"客户端连哪个端口"，不改变监听端口：Web/信令仍然是 `port`。
+                "--game-port" => {
+                    if let Some(v) = iter.next() {
+                        cfg.game_port = v.trim().parse::<u16>().ok();
                     }
                 }
                 "--game-root" => {

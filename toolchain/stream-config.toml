@@ -153,6 +153,10 @@ game = true
 # game_instance = 'mc-1.12.2'
 # 相对路径按 exe 所在目录解析；空串 = exe 旁边的 games\。
 game_root = 'games'
+# 客户端连 MC 的端口。空/不写 = 与上面的 Web 端口一致（同端口部署）。
+# HTTP-Over-MC 这类"Web 端口被插件占着"的平台要单列，否则客户端会去连 Web 端口
+# （1.6.4 实测表现：日志里一直 Connecting to <host>, 25580，永远进不去）。
+# game_port = 25565
 # 开机自启游戏（一般 false：由插件按会话起，避免一台机器上永远跑着一个没人玩的客户端）
 game_autostart = false
 

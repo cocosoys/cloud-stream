@@ -33,6 +33,12 @@ public static class CloudSessionAgent
     static string Version = "";
     static string ServerHost = "";
     static int ServerPort = 0;
+    /**
+     * 客户端真正要连的 MC 端口。绝大多数部署里它等于 ServerPort（平台与游戏同端口），
+     * 但 1.6.4 这类只能靠 HTTP-Over-MC 同端口转发的平台，Web 端口被插件占着，
+     * 游戏端口往往是另一个（如 25574），所以允许用 --game-port 单独指定；0 表示沿用 ServerPort。
+     */
+    static int GamePort = 0;
     /** WebGame 的完整 origin（含 scheme/port），进度推送与配置读取都用它。 */
     static string McBase = "";
     static object Gate = new object();
@@ -122,6 +128,9 @@ public static class CloudSessionAgent
             if (g.Length > 0) GamesRoot = Path.IsPathRooted(g) ? g : Path.Combine(Root, g);
         }
         if (cfg.TryGetValue("port", out v)) int.TryParse(v.Trim(), out StreamPort);
+        // 客户端连 MC 的端口可以和平台 Web 端口不同（HTTP-Over-MC 平台：Web 占 25580，MC 在 25574）。
+        // 写在 toml 里而不是命令行，因为安装器用 VBS 包装启动，命令行参数根本传不进去。
+        if (cfg.TryGetValue("game_port", out v)) { int gp; if (int.TryParse(v.Trim(), out gp) && gp > 0) GamePort = gp; }
         // 是否 TLS 要跟 stream-server 用**同一份证据**：它在启动时只看 <root>\cert.pem
         // 与 key.pem 是否存在就开 TLS（见 run.rs），toml 里的 tls_cert/tls_key 只是
         // 换个位置放证书。以前这里只看 toml 的两个键，设备上证书是安装时就生成在
@@ -311,8 +320,13 @@ public static class CloudSessionAgent
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | (SecurityProtocolType)3072;
         string cliKey = "", cliRoot = "", cliJava = "", cliInstance = "", cliServerHost = "", cliTarget = "", cliVersion = "";
         int cliServerPort = 0;
+        int cliGamePort = 0;
         foreach (var a in args)
         {
+            // --game-port 与 --server-port 分开：前者只决定"客户端连 MC 的端口"，后者是 WebGame 平台
+            // 自己的 HTTP 端口（25580）。两者混用会让"平台端口=游戏端口"的部署（如 25580/25574）连错端口，
+            // 客户端表现是一直卡在 Connecting to <host>, 25580。
+            if (a.StartsWith("--game-port=")) { int gp; if (int.TryParse(a.Substring(12), out gp)) cliGamePort = gp; }
             if (a.StartsWith("--port=")) Port = a.Substring(7);
             else if (a.StartsWith("--key=")) cliKey = a.Substring(6);
             else if (a.StartsWith("--config=")) ConfigPath = a.Substring(9);
@@ -334,6 +348,7 @@ public static class CloudSessionAgent
         if (cliVersion.Length > 0) Version = cliVersion;
         if (cliServerHost.Length > 0) ServerHost = cliServerHost;
         if (cliServerPort > 0) ServerPort = cliServerPort;
+        if (cliGamePort > 0) GamePort = cliGamePort;
         LogFile = Path.Combine(Root, "logs", "agent.log");
         // 客户端目录/版本没在命令行里给全时，从 <game_root>\instances\<game_instance>.json 派生。
         // 这样切版本只改 stream-config.toml 的 game_instance 一处，不必再改 run-120.cmd——
@@ -417,6 +432,18 @@ public static class CloudSessionAgent
             }
         }
         catch (Exception) { }
+
+        // 全新安装时 games\saves、games\instances 都还不存在，而 prepare 里会
+        // Directory.GetDirectories(saves)（工作区残留清扫），天然抛
+        // DirectoryNotFoundException，浏览器看到的只是一句
+        // 「会话准备失败：未能找到路径 …games\saves 的一部分」。
+        // 安装器不预建空目录（空目录会被打包丢失），这里由代理自举。
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(GamesRoot, "saves"));
+            Directory.CreateDirectory(Path.Combine(GamesRoot, "instances"));
+        }
+        catch (Exception ex) { Say("bootstrap games dirs failed: " + ex.Message); }
 
         var listener = new HttpListener();
         listener.Prefixes.Add("http://+:" + Port + "/");
@@ -1095,6 +1122,8 @@ public static class CloudSessionAgent
             {
                 // 每次 prepare 先扫掉残留会话目录：上一轮如果收尾被打断（进程被杀、代理重启），
                 // 这些目录没人认领，会一直占着几十 MB；默认包 default 必须保留。
+                // saves 根目录可能还没被建出来（首次使用前的全新安装），先自举再扫。
+                Directory.CreateDirectory(savesRoot);
                 foreach (var dir in Directory.GetDirectories(savesRoot))
                 {
                     string leaf = Path.GetFileName(dir);
@@ -1134,7 +1163,10 @@ public static class CloudSessionAgent
                     // JavaPath 为空 = 让 stream-server 按版本 json 的 javaVersion 自己挑；
                     // 此时不能顺手写一个 8，那会把 1.20+ 的客户端钉死在 Java 8 上。
                     + (JavaPath.Length == 0 ? 0 : GuessJavaMajor(JavaPath)) + ", \"heap_mb\": 2048},\r\n"
-                    + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + ServerPort + "\", \"--server\", \"" + ServerHost + "\", \"--port\", \"" + ServerPort + "\"]},\r\n"
+                    // 只下发 --server/--port：这是 1.x 全版本都认的直连参数，1.6.4 实测能进服。
+                    // --quickPlayMultiplayer 是 1.20+ 才有的选项，老版本的 joptsimple 解析器遇到未知参数
+                    // 直接抛 UnrecognizedOptionException 退出——表现就是"进程一闪而过、连 logs 目录都没有"。
+                    + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--server\", \"" + ServerHost + "\", \"--port\", \"" + (GamePort > 0 ? GamePort : ServerPort) + "\"]},\r\n"
                     + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
                     + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
                     + "},\r\n"
@@ -1200,6 +1232,10 @@ public static class CloudSessionAgent
 
     static void CopyTree(string src, string dst)
     {
+        // 原版（非 Forge）客户端根本没有 mods\：以前这里直接 Directory.GetFiles 抛
+        // 「未能找到路径 …\mods 的一部分」，浏览器上只是"会话准备失败"，看着像云机坏了。
+        // 源目录不存在 = 没有要复制的东西，跳过而不是中断整个 prepare。
+        if (!Directory.Exists(src)) return;
         Directory.CreateDirectory(dst);
         foreach (var f in Directory.GetFiles(src))
             File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), true);

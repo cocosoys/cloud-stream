@@ -121,6 +121,8 @@ pub struct FileConfig {
     pub game_instance: Option<String>,
     /// `games` 根目录。空串 = 回到默认（exe 旁边的 `games`）。
     pub game_root: Option<String>,
+    /// 客户端连 MC 的端口。不写 = 与 `port` 相同（同端口部署）。
+    pub game_port: Option<u16>,
     /// 服务起来时顺手把游戏也拉起来。
     pub game_autostart: Option<bool>,
 
@@ -284,6 +286,9 @@ impl FileConfig {
             }
         }
         cfg.game_root = opt_path(self.game_root);
+        if let Some(v) = self.game_port {
+            cfg.game_port = Some(v);
+        }
         if let Some(v) = self.game_autostart {
             cfg.game_autostart = v;
         }
@@ -378,6 +383,7 @@ impl FileConfig {
             game: Some(cfg.game_enabled),
             game_instance: Some(cfg.game_instance.clone()),
             game_root: Some(path_or_empty(cfg.game_root.as_deref())),
+            game_port: cfg.game_port,
             game_autostart: Some(cfg.game_autostart),
             kiosk: Some(cfg.kiosk),
             kiosk_autolock: Some(cfg.kiosk_autolock),
