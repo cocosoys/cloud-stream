@@ -54,7 +54,7 @@ pub mod provision;
 mod template;
 mod zipmin;
 
-pub use host::{GameHost, Status};
+pub use host::{GameHost, GameSlot, Status};
 
 use template::{
     args_from_array, args_from_string, drop_empty_values, duplicate_flags, find_flag_value,

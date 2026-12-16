@@ -772,6 +772,100 @@ fn restarting_file(paths: &Paths) -> std::path::PathBuf {
     paths.runtime().join("restarting.txt")
 }
 
+/// 游戏托管的懒加载槽位：实例文件晚到也能自愈。
+///
+/// [`GameHost::new`] 要求 `instances\<id>.json` **此刻**存在。但「先装服务、后下发
+/// 客户端」的部署顺序里，服务启动的那一刻实例文件还没写出来 —— 以前这个构造失败
+/// 是终身的：之后就算实例落了盘，`/api/v1/control/game/*` 也一直 404，只能人工重启
+/// 服务（1.7.10 第三轮回归踩到的就是这条）。
+///
+/// 槽位把「构造」推迟到每次真正要用时重试：实例没来之前照样返回 `None`（调用方
+/// 走原来的 404 门），实例一出现自动接上，不需要重启。
+pub struct GameSlot {
+    cfg: Arc<Config>,
+    host: std::sync::Mutex<Option<Arc<GameHost>>>,
+    /// 最近一次载入失败的原因（只在启动时打一次 error 日志用）。
+    last_err: std::sync::Mutex<String>,
+}
+
+impl GameSlot {
+    /// 启动时先按原样尝试一次。成败都只在这里记日志，之后的重试不刷屏。
+    ///
+    /// 必须在 tokio 运行时里构造：载入成功时会顺带挂上崩溃自愈看守（以及开启
+    /// `game_autostart` 时的自动拉起），与改造前 `run()` 里挂的是同一批东西。
+    pub fn new(cfg: Arc<Config>) -> Self {
+        let slot = Self {
+            cfg,
+            host: std::sync::Mutex::new(None),
+            last_err: std::sync::Mutex::new(String::new()),
+        };
+        if slot.load().is_none() {
+            // 失败原因只在启动时说一次：之后每次请求都会再试，但实例没来之前
+            // 每次都是同一条 "读不到实例文件"，按请求打日志会把日志刷爆。
+            let reason = slot
+                .last_err
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            log::error!("game: 托管已启用，但实例载入失败：{reason}（实例写盘后会自动接上，无需重启）");
+        }
+        slot
+    }
+
+    /// 取当前托管对象；还没有就再试着载入一次（实例文件出现后自愈）。
+    pub fn get(&self) -> Option<Arc<GameHost>> {
+        if let Ok(guard) = self.host.lock() {
+            if let Some(host) = guard.as_ref() {
+                return Some(Arc::clone(host));
+            }
+        }
+        self.load()
+    }
+
+    fn load(&self) -> Option<Arc<GameHost>> {
+        let mut guard = match self.host.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(host) = guard.as_ref() {
+            return Some(Arc::clone(host));
+        }
+        match GameHost::new(&self.cfg) {
+            Ok(host) => {
+                log::info!("game: hosting instance {:?}", host.instance_id());
+                // 与改造前 `run()` 里的启动路径同一套语义：崩溃自愈看守无条件挂，
+                // autostart 只在配置开启时后台拉起（游戏起来了才 autolock）。
+                host.spawn_supervisor(Arc::clone(&self.cfg));
+                if self.cfg.game_autostart {
+                    let this = Arc::clone(&host);
+                    let cfg = Arc::clone(&self.cfg);
+                    tokio::spawn(async move {
+                        match this.start(&cfg).await {
+                            Ok(status) => {
+                                log::info!("game: autostart ok pid={:?}", status.pid);
+                                if crate::kiosk::autolock(&cfg) {
+                                    if let Err(err) = crate::kiosk::engage("autolock") {
+                                        log::warn!("kiosk: autolock 失败：{err}");
+                                    }
+                                }
+                            }
+                            Err(err) => log::error!("game: autostart failed: {err}"),
+                        }
+                    });
+                }
+                *guard = Some(Arc::clone(&host));
+                Some(host)
+            }
+            Err(err) => {
+                if let Ok(mut e) = self.last_err.lock() {
+                    *e = err;
+                }
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

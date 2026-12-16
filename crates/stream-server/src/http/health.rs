@@ -1914,22 +1914,25 @@ where
 
     match result {
         Ok((spec, boot)) => {
-            // 托管对象是**启动时**按实例构造的（`GameHost::new`）。所以：
-            // - 托管在跑（实例当初就读得到）→ `start()` 每次都会重读实例，新文件立刻生效；
-            // - 托管没起来（当初实例缺失）→ 现在只是把文件补上了，`/game/*` 仍然是
-            //   404，必须重启一次让托管重新构造。这一条必须回给调用方，否则 ERP 会
-            //   以为"自举成功 = 现在能开游戏"，然后在点启动时看到没反应。
+            // 托管对象由 `game::GameSlot` 懒加载：启动时按实例构造一次，实例文件
+            // 晚到（先装服务、后下发客户端）时会在下一次用到时自动重试。所以：
+            // - 托管已就绪 → `start()` 每次都会重读实例，新文件立刻生效；
+            // - 已启用托管但当时没构造出来 → 实例刚写盘，下次请求自动接上，不用重启；
+            // - 游戏托管根本没开（`game = false`）→ 只能改配置并重启。
+            let (restart_required, note) = if host_ready {
+                (false, "游戏托管已在运行：每次 game/start 都会重读实例，新文件立刻生效")
+            } else if cfg.game_enabled {
+                (false, "实例已写盘；游戏托管会在下一次请求时自动载入，无需重启")
+            } else {
+                (true, "实例已写盘，但这台机器没有启用游戏托管（game = true / --game）；启用并重启服务后才可用")
+            };
             json_reply(stream, 200, "OK", json!({
                 "ok": true,
                 "created": boot.is_some(),
                 "path": boot.as_ref().map(|b| b.path.display().to_string()),
                 "derived_from": boot.as_ref().map(|b| b.derived_from.clone()),
-                "restart_required": !host_ready,
-                "note": if host_ready {
-                    "游戏托管已在运行：每次 game/start 都会重读实例，新文件立刻生效"
-                } else {
-                    "实例已写盘，但游戏托管没起来（启动时实例缺失）；重启服务后 /game/* 才可用"
-                },
+                "restart_required": restart_required,
+                "note": note,
                 "instance": serde_json::to_value(&spec).unwrap_or(Value::Null),
             }))
             .await

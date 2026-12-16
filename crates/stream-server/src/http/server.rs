@@ -280,7 +280,7 @@ async fn handle_connection<S>(
     chunks: file_transfer::ChunkStore,
     health: crate::http::HealthProbe,
     peer: std::net::IpAddr,
-    game: Option<Arc<crate::game::GameHost>>,
+    game: Option<Arc<crate::game::GameSlot>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -302,7 +302,7 @@ async fn handle_inner<S>(
     chunks: file_transfer::ChunkStore,
     health: crate::http::HealthProbe,
     peer: std::net::IpAddr,
-    game: Option<Arc<crate::game::GameHost>>,
+    game: Option<Arc<crate::game::GameSlot>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -492,6 +492,8 @@ where
                 stream.read_exact(&mut rest).await?;
                 body.extend_from_slice(&rest);
             }
+            // 懒加载：托管还没就位（启动时实例文件还没写）时，这里再试着载入一次。
+            let host = game.as_ref().and_then(|slot| slot.get());
             let _ = crate::http::health::handle_control(
                 &mut stream,
                 action,
@@ -499,7 +501,7 @@ where
                 &registry,
                 &pipelines,
                 &cfg,
-                game.as_ref(),
+                host.as_ref(),
             )
             .await;
             return Ok(());
@@ -576,6 +578,7 @@ where
         // simply idle, 503 when the process is up but frames stopped going out —
         // that distinction is the whole point, `Route::Status` cannot make it.
         crate::http::Route::Health => {
+            let host = game.as_ref().and_then(|slot| slot.get());
             let _ = crate::http::health::handle_health(
                 &mut stream,
                 &cfg,
@@ -585,7 +588,7 @@ where
                 &health,
                 // #110: 谁在问，决定报多少。
                 &principal,
-                game.as_ref(),
+                host.as_ref(),
             )
             .await;
             return Ok(());
@@ -722,6 +725,7 @@ where
         crate::http::Route::Control { action }
             if action == "ops/config" || action == "ops/upgrade" =>
         {
+            let host = game.as_ref().and_then(|slot| slot.get());
             crate::http::health::handle_control(
                 &mut stream,
                 &action,
@@ -729,7 +733,7 @@ where
                 &registry,
                 &pipelines,
                 &cfg,
-                game.as_ref(),
+                host.as_ref(),
             )
             .await?;
             return Ok(());
@@ -1055,51 +1059,21 @@ pub async fn serve(cfg: Arc<Config>) -> Result<()> {
 
     let registry = SessionRegistry::default();
 
-    // 游戏托管：实例在服务起来时载入一次。
+    // 游戏托管：启动时载入一次；实例文件晚到（先装服务、后下发客户端）时由
+    // 槽位在下次用到时自动重试，不再需要人工重启 —— 见 `game::GameSlot`。
     //
     // 载入失败**不拖垮服务** —— 串流本身还能用，页面上还能看到 `/api/v1/health`
     // 里那句话。把"实例 json 少了个字段"升级成"整个被控端不上线"，是让一个
     // 配置错误变成一次停机。
-    let game = if cfg.game_enabled {
-        match crate::game::GameHost::new(&cfg) {
-            Ok(host) => {
-                log::info!("game: hosting instance {:?}", host.instance_id());
-                Some(host)
-            }
-            Err(err) => {
-                log::error!("game: 托管已启用，但实例载入失败：{err}");
-                None
-            }
-        }
+    //
+    // 崩溃自愈看守与 autostart（`game_autostart`）由槽位在托管就位时挂上，
+    // 与改造前在这里挂的是同一批东西，懒加载接上的那次也不缺。
+    let game: Option<Arc<crate::game::GameSlot>> = if cfg.game_enabled {
+        Some(Arc::new(crate::game::GameSlot::new(cfg.clone())))
     } else {
         None
     };
 
-    // autostart：后台起，不挡监听循环。游戏要几十秒才到主菜单，而端口现在就该
-    // 能应答 —— 部署脚本的健康检查不会等它。
-    if let Some(host) = game.clone() {
-        if cfg.game_autostart {
-            let cfg_for_game = cfg.clone();
-            tokio::spawn(async move {
-                match host.start(&cfg_for_game).await {
-                    Ok(status) => {
-                        log::info!("game: autostart ok pid={:?}", status.pid);
-                        // 与 `POST control/game/start` 同一条规则：游戏起来了才锁。
-                        if crate::kiosk::autolock(&cfg_for_game) {
-                            if let Err(err) = crate::kiosk::engage("autolock") {
-                                log::warn!("kiosk: autolock 失败：{err}");
-                            }
-                        }
-                    }
-                    Err(err) => log::error!("game: autostart failed: {err}"),
-                }
-            });
-        }
-    }
-    // 崩溃自愈：`restart_max = 0` 时它自己什么都不做，所以无条件挂上。
-    if let Some(host) = game.as_ref() {
-        host.spawn_supervisor(cfg.clone());
-    }
     // #102: how many sessions may hold the stream at once. One shared encoder
     // means "one more viewer" is not free — it costs a packetizer pass and a
     // full copy of the bitrate — so the bound exists to protect the people

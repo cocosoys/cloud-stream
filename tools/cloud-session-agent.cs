@@ -31,6 +31,15 @@ public static class CloudSessionAgent
     static string JavaPath = "";
     static string InstanceId = "";
     static string Version = "";
+    /**
+     * 真正要写进实例 JSON / options.txt 的 **Minecraft 版本号**（= 客户端目录
+     * {@code versions\<x>\<x>.json} 里的那个 x），与 ERP 的"包版本号"是两件事：
+     * 包版本号是构建戳（如 20261214-1708-133439828），只用来判"要不要更新"；
+     * 版本目录名是版本（如 1.7.10），stream-server 拿它去读版本 json 算 classpath。
+     * 早先两者混用，下发过一次带构建戳的包之后实例里就写成
+     * {@code versions\20261214-...\20261214-....json}，启动直接 409 "读不到版本 json"。
+     */
+    static string McVersion { get { return ClientDirName.Length > 0 ? ClientDirName : Version; } }
     static string ServerHost = "";
     static int ServerPort = 0;
     /**
@@ -258,7 +267,7 @@ public static class CloudSessionAgent
                 + "  \"saves_dir\": \"saves/" + InstanceId + "\",\r\n"
                 + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": "
                 + (JavaPath.Length == 0 ? 0 : GuessJavaMajor(JavaPath)) + ", \"heap_mb\": 2048},\r\n"
-                + "  \"game\": {\"version\": \"" + Version + "\"},\r\n"
+                + "  \"game\": {\"version\": \"" + McVersion + "\"},\r\n"
                 + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
                 + "}\r\n";
             File.WriteAllText(Path.Combine(dir, InstanceId + ".json"), json, new UTF8Encoding(false));
@@ -1138,7 +1147,7 @@ public static class CloudSessionAgent
                     // 一失焦就弹 Game Menu，串流画面永远停在菜单上（1.12.2/1.20.1 实测都这样）
                     // fullscreen 由平台下发。override* 只给 windowed 写：真全屏下 MC 完全忽略它，
                     // 落一份"看起来会生效、实际不生效"的尺寸只会让后来人对着一份假参数排查。
-                    "version:" + Version + "\r\n"
+                    "version:" + McVersion + "\r\n"
                     + "fullscreen:" + (fullscreen ? "true" : "false") + "\r\n"
                     + "renderDistance:8\r\n"
                     + "guiScale:" + guiScale + "\r\n"
@@ -1166,7 +1175,7 @@ public static class CloudSessionAgent
                     // 只下发 --server/--port：这是 1.x 全版本都认的直连参数，1.6.4 实测能进服。
                     // --quickPlayMultiplayer 是 1.20+ 才有的选项，老版本的 joptsimple 解析器遇到未知参数
                     // 直接抛 UnrecognizedOptionException 退出——表现就是"进程一闪而过、连 logs 目录都没有"。
-                    + "  \"game\": {\"version\": \"" + Version + "\", \"player\": \"" + player + "\", \"game_args\": [\"--server\", \"" + ServerHost + "\", \"--port\", \"" + (GamePort > 0 ? GamePort : ServerPort) + "\"]},\r\n"
+                    + "  \"game\": {\"version\": \"" + McVersion + "\", \"player\": \"" + player + "\", \"game_args\": [\"--server\", \"" + ServerHost + "\", \"--port\", \"" + (GamePort > 0 ? GamePort : ServerPort) + "\"]},\r\n"
                     + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
                     + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
                     + "},\r\n"
