@@ -1024,6 +1024,46 @@ fn jvm_arg_is_ours(arg: &str) -> bool {
         || key.starts_with("-Dminecraft.launcher.")
 }
 
+/// 兜底 log4j2 XML：不依赖 Disruptor（用普通 `RollingFile` 而非 `RollingRandomAccessFile`，
+/// 老版本 log4j-core 也能加载），同时输出到 `latest.log` 与 Console（Console 再由 host.rs
+/// 重定向到 runtime/console.log）。路径写成绝对路径并统一用正斜杠、转义 XML 特殊字符。
+fn fallback_log4j2_xml(latest_log: &Path, archive_pattern: &Path) -> String {
+    fn esc(p: &Path) -> String {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<Configuration status=\"WARN\">\n\
+  <Appenders>\n\
+    <Console name=\"SysOut\" target=\"SYSTEM_OUT\">\n\
+      <PatternLayout pattern=\"[%d{{HH:mm:ss}}] [%t/%level]: %msg%n\"/>\n\
+    </Console>\n\
+    <RollingFile name=\"File\" fileName=\"{latest}\" filePattern=\"{archive}\">\n\
+      <PatternLayout pattern=\"[%d{{HH:mm:ss}}] [%t/%level]: %msg%n\"/>\n\
+      <Policies>\n\
+        <TimeBasedTriggeringPolicy/>\n\
+        <OnStartupTriggeringPolicy/>\n\
+      </Policies>\n\
+      <DefaultRolloverStrategy max=\"5\"/>\n\
+    </RollingFile>\n\
+  </Appenders>\n\
+  <Loggers>\n\
+    <Root level=\"info\">\n\
+      <AppenderRef ref=\"File\"/>\n\
+      <AppenderRef ref=\"SysOut\"/>\n\
+    </Root>\n\
+  </Loggers>\n\
+</Configuration>\n",
+        latest = esc(latest_log),
+        archive = esc(archive_pattern)
+    )
+}
+
 impl InstanceSpec {
     /// 组装启动计划（纯计算 + 一次 natives 解压）。
     ///
@@ -1161,9 +1201,15 @@ impl InstanceSpec {
         let (json_jvm, json_jvm_dropped) = jvm_from_json(&vj, &ph, feat)?;
         jvm.extend(json_jvm);
 
-        // log4j2 的配置（1.12+）。给了它 `logs/latest.log` 才有正常格式；文件不在
-        // 就跳过 —— 这不该阻止启动，只是日志换成 log4j 默认样式。
+        // log4j2 的配置（1.12+）。优先用版本 json 指定的 assets\log_configs\<id>；
+        // 文件不在或版本未声明时不再退回 log4j 默认（默认只往 Console 打，而 7 个发行包
+        // 实测有 6 个没打包 log_configs，一旦只记 latest.log 就等于零日志），改为在
+        // runtime 写一份兜底 log4j2-cloud.xml 注入 -Dlog4j.configurationFile。
+        // 若实例 jvm_args 已显式指定 -Dlog4j.configurationFile，尊重实例覆盖不注入。
         let mut log_note: Option<String> = None;
+        let user_log4j_cfg = self.java.jvm_args.iter().any(|a| a.starts_with("-Dlog4j.configurationFile"));
+        let json_log4j_cfg = jvm.iter().any(|t| t.text.starts_with("-Dlog4j.configurationFile"));
+        let mut used_official_cfg = false;
         if let Some(arg) = merged.pointer("/logging/client/argument").and_then(Value::as_str) {
             let id = merged
                 .pointer("/logging/client/file/id")
@@ -1174,11 +1220,38 @@ impl InstanceSpec {
                 let mut lp = Placeholders::new();
                 lp.set("path", cfg_file.to_string_lossy().into_owned());
                 jvm.push(ArgToken::json(lp.expand(arg)?));
-            } else if !arg.trim().is_empty() {
-                log_note = Some(format!(
-                    "logging: assets\\log_configs\\{id} 不存在，本次用 log4j 默认配置"
-                ));
+                used_official_cfg = true;
             }
+        }
+        if !used_official_cfg && !user_log4j_cfg && !json_log4j_cfg {
+            let logs_dir = saves.join("logs");
+            let latest_log = logs_dir.join("latest.log");
+            let archive_pattern = logs_dir.join("%d{yyyy-MM-dd}-%i.log.gz");
+            let cfg_path = paths.runtime().join("log4j2-cloud.xml");
+            let xml = fallback_log4j2_xml(&latest_log, &archive_pattern);
+            let prep = std::fs::create_dir_all(&logs_dir)
+                .and_then(|_| std::fs::create_dir_all(paths.runtime()))
+                .and_then(|_| std::fs::write(&cfg_path, xml));
+            match prep {
+                Ok(()) => {
+                    jvm.push(ArgToken::builtin(format!(
+                        "-Dlog4j.configurationFile={}",
+                        cfg_path.display()
+                    )));
+                    log_note = Some(format!(
+                        "logging: 使用兜底 log4j2 配置 {} -> {}（官方 log_configs 不存在或未声明）",
+                        cfg_path.display(),
+                        latest_log.display()
+                    ));
+                }
+                Err(err) => {
+                    log_note = Some(format!(
+                        "logging: 兜底 log4j2 配置写入失败（{err}），退回 log4j 默认输出（另有 runtime/console.log）"
+                    ));
+                }
+            }
+        } else if !used_official_cfg {
+            log_note = Some("logging: 参数里已存在 -Dlog4j.configurationFile，跳过兜底 log4j 配置注入".to_owned());
         }
 
         jvm.extend(self.java.jvm_args.iter().cloned().map(ArgToken::instance));
@@ -1846,6 +1919,19 @@ mod tests {
         let (out, dropped) = jvm_from_json(&chain, &ph(), Features::default()).unwrap();
         assert_eq!(texts(&out), vec!["-Dtest.keep=1"]);
         assert_eq!(dropped, 4, "-Djava.library.path / -cp 与其值 / -Xmx999M");
+    }
+
+    #[test]
+    fn fallback_log4j2_xml_is_self_contained_and_escaped() {
+        let xml = fallback_log4j2_xml(
+            Path::new(r"C:\Program Files\mc\logs\latest.log"),
+            Path::new(r"C:\a&b\logs\%d{yyyy-MM-dd}-%i.log.gz"),
+        );
+        assert!(xml.contains("fileName=\"C:/Program Files/mc/logs/latest.log\""));
+        assert!(xml.contains("filePattern=\"C:/a&amp;b/logs/%d{yyyy-MM-dd}-%i.log.gz\""));
+        assert!(xml.contains("<RollingFile "));
+        assert!(!xml.contains("RollingRandomAccessFile"), "老 log4j-core 无 Disruptor 也能用 RollingFile");
+        assert!(!xml.contains("${"), "XML 内不得含未展开的占位符");
     }
 
     #[test]

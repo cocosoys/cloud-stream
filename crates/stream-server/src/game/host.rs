@@ -240,14 +240,36 @@ impl GameHost {
         }
 
         let args = plan.args();
+        // stdout/stderr 落一份文件，不再丢进 NUL：当 assets\log_configs 缺失时 log4j
+        // 默认只往 Console 打，而 JVM / LWJGL 原生层报错（GLFW error、链接失败、主类
+        // 找不到）更是在 log4j 初始化之前就只走 stderr。落盘失败只退回 NUL，绝不
+        // 因为"写不了控制台日志"让游戏起不来。
+        let console_log_path = self.paths.runtime().join("console.log");
+        let console_log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&console_log_path);
         let mut cmd = Command::new(&plan.java);
-        cmd.args(&args)
-            .current_dir(&plan.cwd)
-            // 子进程的 stdio 全部指向 NUL：游戏自己写 logs\latest.log，而父进程
-            // 是 GUI 子系统，把句柄传下去只会多一条没人读的管道。
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args(&args).current_dir(&plan.cwd).stdin(Stdio::null());
+        match console_log {
+            Ok(out) => match out.try_clone() {
+                Ok(err) => {
+                    cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+                }
+                Err(e) => {
+                    log::warn!("game: 复制 console.log 句柄失败（stderr 走 NUL）：{e}");
+                    cmd.stdout(Stdio::from(out)).stderr(Stdio::null());
+                }
+            },
+            Err(e) => {
+                log::warn!(
+                    "game: 打不开控制台日志 {}（stdout/stderr 走 NUL）：{e}",
+                    console_log_path.display()
+                );
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
         // Windows：无控制台窗口；Unix：独立进程组（见 platform::configure_child）。
         super::platform::configure_child(&mut cmd);
         let child = cmd
@@ -642,6 +664,32 @@ mod win {
     struct FindCtx {
         pid: u32,
         found: HWND,
+        fallback: HWND,
+    }
+
+    unsafe fn class_of(hwnd: HWND) -> String {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..n as usize])
+        }
+    }
+
+    /// 辅助窗口：同属 javaw 进程，但对它们发 WM_CLOSE 不会让游戏退出，对输入法发还可能弹出输入法框。
+    /// 只在精确类名都没命中时用于过滤兜底候选。
+    fn is_helper_class(class: &str) -> bool {
+        matches!(
+            class,
+            "IME"
+                | "Default IME"
+                | "MSCTFIME UI"
+                | "D3DFocusWindow"
+                | "ConsoleWindowClass"
+                | "OleMainThreadWndClass"
+                | "GDI+ Window"
+        ) || class.starts_with("SunAwt")
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -651,35 +699,36 @@ mod win {
         if pid != ctx.pid {
             return 1;
         }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if n <= 0 {
-            return 1;
-        }
-        let class = String::from_utf16_lossy(&buf[..n as usize]);
-        // 只认 LWJGL：同一个进程还有 D3DFocusWindow / SunAwtToolkit / IME 几个
-        // 辅助窗口，对它们发 WM_CLOSE 不会让游戏退出，对 IME 发还可能弹出输入法。
-        if class == "LWJGL" {
+        let class = class_of(hwnd);
+        // 游戏主窗口：LWJGL2（≤1.12.2）类名是 LWJGL，LWJGL3/GLFW（1.13+）类名是 GLFW30。
+        // 只认这几个精确类名 + 下面的非辅助可见窗口兜底，避开 D3DFocusWindow / SunAwtToolkit / IME。
+        if class == "LWJGL" || class == "GLFW30" {
             ctx.found = hwnd;
             return 0;
+        }
+        if ctx.fallback == 0 && IsWindowVisible(hwnd) != 0 && !is_helper_class(&class) {
+            ctx.fallback = hwnd;
         }
         1
     }
 
     pub fn find(pid: u32) -> Option<HWND> {
-        let mut ctx = FindCtx { pid, found: 0 };
+        let mut ctx = FindCtx { pid, found: 0, fallback: 0 };
         unsafe {
             EnumWindows(Some(enum_cb), &mut ctx as *mut FindCtx as LPARAM);
         }
-        if ctx.found == 0 {
-            None
-        } else {
+        if ctx.found != 0 {
             Some(ctx.found)
+        } else if ctx.fallback != 0 {
+            Some(ctx.fallback)
+        } else {
+            None
         }
     }
 
     pub fn describe(pid: u32) -> Option<WindowInfo> {
         let hwnd = find(pid)?;
+        let class = unsafe { class_of(hwnd) };
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let ok = unsafe { GetWindowRect(hwnd, &mut rect) };
         if ok == 0 {
@@ -687,7 +736,7 @@ mod win {
         }
         Some(WindowInfo {
             hwnd: hwnd as u64,
-            class: "LWJGL".to_owned(),
+            class,
             width: rect.right - rect.left,
             height: rect.bottom - rect.top,
             x: rect.left,
