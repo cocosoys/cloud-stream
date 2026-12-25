@@ -965,6 +965,186 @@ public static class CloudSessionAgent
         return a >= 8 ? a : 8;
     }
 
+    /** 从 JDK/JRE 的 release 文件读取主版本；读不到时退回路径名推断。 */
+    static int ProbeJavaMajor(string javaExe)
+    {
+        if (string.IsNullOrEmpty(javaExe)) return 0;
+        try
+        {
+            string bin = Path.GetDirectoryName(javaExe);
+            string home = bin == null ? "" : Path.GetDirectoryName(bin);
+            if (!string.IsNullOrEmpty(home))
+            {
+                string rel = Path.Combine(home, "release");
+                if (File.Exists(rel))
+                {
+                    foreach (var raw in File.ReadAllLines(rel))
+                    {
+                        string t = raw.Trim();
+                        if (!t.StartsWith("JAVA_VERSION=", StringComparison.Ordinal)) continue;
+                        string v = t.Substring("JAVA_VERSION=".Length).Trim().Trim('"');
+                        string[] parts = v.Split('.');
+                        int n;
+                        if (parts.Length > 0 && int.TryParse(parts[0], out n))
+                        {
+                            if (n == 1 && parts.Length > 1) int.TryParse(parts[1], out n);
+                            if (n >= 5) return n;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception) { }
+        return GuessJavaMajor(javaExe);
+    }
+
+    static string JavaExeInHome(string home)
+    {
+        if (string.IsNullOrEmpty(home) || !Directory.Exists(home)) return "";
+        string w = Path.Combine(home, "bin", "javaw.exe");
+        if (File.Exists(w)) return w;
+        string j = Path.Combine(home, "bin", "java.exe");
+        return File.Exists(j) ? j : "";
+    }
+
+    /** 向下扫 depth 层找第一个 JRE 根（含 bin\javaw.exe 或 bin\java.exe）。 */
+    static void CollectJavaHomes(string root, int depth, List<string> bins, HashSet<string> seen)
+    {
+        if (depth < 0 || string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
+        string exe = JavaExeInHome(root);
+        if (exe.Length > 0)
+        {
+            string key = root.TrimEnd('\\').ToLowerInvariant();
+            if (seen.Add(key)) bins.Add(exe);
+            return;
+        }
+        try
+        {
+            string[] kids = Directory.GetDirectories(root);
+            Array.Sort(kids, StringComparer.OrdinalIgnoreCase);
+            foreach (var k in kids) CollectJavaHomes(k, depth - 1, bins, seen);
+        }
+        catch (Exception) { }
+    }
+
+    static List<string> DiscoverJavaExes()
+    {
+        var bins = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectJavaHomes(Path.Combine(GamesRoot, "runtime", "jre"), 3, bins, seen);
+        CollectJavaHomes(Environment.GetEnvironmentVariable("JAVA_HOME"), 0, bins, seen);
+        string[] vendors = new string[] { "Java", "Eclipse Adoptium", "Microsoft", "Zulu", "BellSoft", "Amazon Corretto", "AdoptOpenJDK", "Semeru" };
+        foreach (var varName in new string[] { "ProgramFiles", "ProgramFiles(x86)" })
+        {
+            string baseDir = Environment.GetEnvironmentVariable(varName);
+            if (string.IsNullOrEmpty(baseDir)) continue;
+            foreach (var v in vendors) CollectJavaHomes(Path.Combine(baseDir, v), 2, bins, seen);
+        }
+        CollectJavaHomes(Path.Combine(ClientDir, "runtime"), 4, bins, seen);
+        // 历史/实验室放置：云机 JDK8/17 在 C:\dev\jdk*，JDK25 在 tools\jdk25。
+        CollectJavaHomes(@"C:\mc\jre8", 0, bins, seen);
+        CollectJavaHomes(@"C:\dev\jdk8\jdk8u504-b01", 0, bins, seen);
+        CollectJavaHomes(@"C:\dev", 1, bins, seen);
+        CollectJavaHomes(Path.Combine(Root, "tools"), 1, bins, seen);
+        return bins;
+    }
+
+    /** 目标客户端版本要求的 Java 主版本：优先 versions/<v>/<v>.json 的 javaVersion.majorVersion，
+        缺失时按 MC 版本区间兜底（1.12 无该字段；1.21+ 为 21；26.x 为 25）。 */
+    static int RequiredJavaMajor(string version)
+    {
+        try
+        {
+            string vf = Path.Combine(ClientDir, "versions", version, version + ".json");
+            if (File.Exists(vf))
+            {
+                string text = File.ReadAllText(vf);
+                var m = Regex.Match(text, "\"javaVersion\"\\s*:\\s*\\{[^}]*\"majorVersion\"\\s*:\\s*(\\d+)");
+                int n;
+                if (m.Success && int.TryParse(m.Groups[1].Value, out n) && n >= 5) return n;
+            }
+        }
+        catch (Exception) { }
+        int major, minor;
+        if (!TryMcMajorMinor(version, out major, out minor)) return 8;
+        if (major > 1) return 25;
+        if (major == 1 && minor >= 21) return 21;
+        if (major == 1 && minor >= 18) return 17;
+        if (major == 1 && minor >= 17) return 16;
+        return 8;
+    }
+
+    /** Prepare 阶段按目标版本校验/重选 Java，避免沿用旧实例的 JavaPath。 */
+    static string ResolveJavaForTarget(string version)
+    {
+        int required = RequiredJavaMajor(version);
+        int current = ProbeJavaMajor(JavaPath);
+        if (JavaPath.Length > 0 && File.Exists(JavaPath) && (required <= 0 || current == required))
+        {
+            Say("Prepare Java: version=" + version + " 需要=Java " + required + " 当前=" + JavaPath
+                + " (Java " + current + ") 校验通过");
+            return JavaPath;
+        }
+        if (required <= 0) return JavaPath;
+        var cands = DiscoverJavaExes();
+        string exact = "";
+        string above = "";
+        int aboveMajor = int.MaxValue;
+        foreach (var exe in cands)
+        {
+            int m = ProbeJavaMajor(exe);
+            if (m == required && exact.Length == 0) exact = exe;
+            if (m > required && m < aboveMajor) { above = exe; aboveMajor = m; }
+        }
+        string picked = exact.Length > 0 ? exact : above;
+        if (picked.Length > 0)
+        {
+            Say("Prepare Java: version=" + version + " 需要=Java " + required
+                + " 旧=" + (JavaPath.Length > 0 ? JavaPath + "(Java " + current + ")" : "空")
+                + " 重选=" + picked + "(Java " + ProbeJavaMajor(picked) + ")");
+            return picked;
+        }
+        Say("Prepare Java: version=" + version + " 需要=Java " + required
+            + " 未找到合适运行时（扫描 " + cands.Count + " 个），清空 java.path 交给 stream-server 按版本 json 选择");
+        return "";
+    }
+
+    /** 解析 Minecraft 版本号的前两段（如 1.16.5 -> 1.16、26.4 -> 26.4）。
+        解析失败返回 false，调用方按旧行为处理，避免快照/自定义版本被误判成 1.20+。 */
+    static bool TryMcMajorMinor(string v, out int major, out int minor)
+    {
+        major = 0;
+        minor = 0;
+        if (string.IsNullOrEmpty(v)) return false;
+        var m = Regex.Match(v, @"^\s*(\d+)(?:\.(\d+))?");
+        if (!m.Success) return false;
+        if (!int.TryParse(m.Groups[1].Value, out major)) return false;
+        if (m.Groups[2].Success) int.TryParse(m.Groups[2].Value, out minor);
+        return true;
+    }
+
+    static bool McAtLeast(string v, int reqMajor, int reqMinor)
+    {
+        int major, minor;
+        if (!TryMcMajorMinor(v, out major, out minor)) return false;
+        return major > reqMajor || (major == reqMajor && minor >= reqMinor);
+    }
+
+    /** 1.20+ 不再读取 --server/--port，改用 Quick Play 直连参数。 */
+    static bool UsesQuickPlayArgs()
+    {
+        return McAtLeast(McVersion, 1, 20);
+    }
+
+    /** 1.16–1.19 的离线社会交互服务会因 multiplayer_server 权限被禁而跳过自动进服。
+        通过全部四个 minecraft.api.* host 属性把 services 指到本机关闭端口，使
+        checkPrivileges() 抛 AuthenticationUnavailableException，让客户端回退
+        OfflineSocialInteractions；不修改 hosts，也不影响旧版（<1.16）客户端。 */
+    static bool NeedsOfflineSocialBypass()
+    {
+        return McAtLeast(McVersion, 1, 16) && !McAtLeast(McVersion, 1, 20);
+    }
+
     /** 把当前状态推给 WebGame，并从响应里取最新的推送间隔（配置永远以服务器为准）。 */
     static void PushProgress()
     {
@@ -1102,7 +1282,14 @@ public static class CloudSessionAgent
             // 包正在下载/解包：此时换目录会把正在启动的客户端拽掉，必须先等更新结束
             if (UpRunning)
             { Respond(ctx, 409, "{\"ok\":false,\"error\":\"updating\",\"state\":\"" + UpState + "\"}"); return; }
-            if (!dry && pkgTarget.Length > 0) ClientDirName = pkgTarget;
+            if (!dry && pkgTarget.Length > 0 && pkgTarget != ClientDirName)
+            {
+                bool changed = ClientDirName.Length > 0;
+                ClientDirName = pkgTarget;
+                // 目录名即版本：换目标客户端时必须同步 Version，不能沿用旧实例的版本号。
+                Version = pkgTarget;
+                if (changed) Say("Prepare 切换目标客户端: targetDir=" + pkgTarget + " version=" + Version);
+            }
             // 版本仍空则按"目录名即版本"补齐：ERP 只下发目录时也能起来。
             if (!dry && Version.Length == 0 && ClientDirName.Length > 0) Version = ClientDirName;
             string localVersion = LocalVersion();
@@ -1163,25 +1350,46 @@ public static class CloudSessionAgent
                 var logDir = Path.Combine(clientDir, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
 
+                int connectPort = GamePort > 0 ? GamePort : ServerPort;
+                bool quickPlay = UsesQuickPlayArgs();
+                bool offlineSocial = NeedsOfflineSocialBypass();
+                string gameArgsJson = quickPlay
+                    ? "[\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + connectPort + "\"]"
+                    : "[\"--server\", \"" + ServerHost + "\", \"--port\", \"" + connectPort + "\"]";
+                // 1.16–1.19 纯离线模式：authlib 的 EnvironmentParser 要求四个 host 属性
+                // 同时存在才会启用 properties 环境，否则会整组忽略并回到 PROD。
+                string jvmArgsJson = offlineSocial
+                    ? ", \"jvm_args\": ["
+                      + "\"-Dminecraft.api.auth.host=https://authserver.mojang.com\", "
+                      + "\"-Dminecraft.api.account.host=https://api.mojang.com\", "
+                      + "\"-Dminecraft.api.session.host=https://sessionserver.mojang.com\", "
+                      + "\"-Dminecraft.api.services.host=http://127.0.0.1:1\"]"
+                    : "";
+                // 目标版本决定 Java：优先校验当前 JavaPath，不满足则从本机候选里重选；
+                // 找不到时留空交给 stream-server 按版本 json 的 javaVersion 自己挑。
+                string chosenJava = ResolveJavaForTarget(McVersion);
+                if (!dry) JavaPath = chosenJava;
                 string instanceJson = "{\r\n"
                     + "  \"schema\": 1,\r\n"
                     + "  \"name\": \"cloud session " + sessionId + "\",\r\n"
                     + "  \"client_dir\": \"clients/" + ClientDirName + "\",\r\n"
                     + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
-                    + "  \"java\": {\"path\": \"" + JavaPath.Replace("\\", "\\\\") + "\", \"major\": "
-                    // JavaPath 为空 = 让 stream-server 按版本 json 的 javaVersion 自己挑；
+                    + "  \"java\": {\"path\": \"" + chosenJava.Replace("\\", "\\\\") + "\", \"major\": "
+                    // chosenJava 为空 = 让 stream-server 按版本 json 的 javaVersion 自己挑；
                     // 此时不能顺手写一个 8，那会把 1.20+ 的客户端钉死在 Java 8 上。
-                    + (JavaPath.Length == 0 ? 0 : GuessJavaMajor(JavaPath)) + ", \"heap_mb\": 2048},\r\n"
-                    // 只下发 --server/--port：这是 1.x 全版本都认的直连参数，1.6.4 实测能进服。
-                    // --quickPlayMultiplayer 是 1.20+ 才有的选项，老版本的 joptsimple 解析器遇到未知参数
-                    // 直接抛 UnrecognizedOptionException 退出——表现就是"进程一闪而过、连 logs 目录都没有"。
-                    + "  \"game\": {\"version\": \"" + McVersion + "\", \"player\": \"" + player + "\", \"game_args\": [\"--server\", \"" + ServerHost + "\", \"--port\", \"" + (GamePort > 0 ? GamePort : ServerPort) + "\"]},\r\n"
+                    + (chosenJava.Length == 0 ? 0 : ProbeJavaMajor(chosenJava)) + ", \"heap_mb\": 2048" + jvmArgsJson + "},\r\n"
+                    // <1.20 用 --server/--port；1.20+ 只认 --quickPlayMultiplayer（26.4 也已验证）。
+                    // 旧版本 joptsimple 遇到未知参数会直接退出，所以必须按版本分流。
+                    + "  \"game\": {\"version\": \"" + McVersion + "\", \"player\": \"" + player + "\", \"game_args\": " + gameArgsJson + "},\r\n"
                     + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
                     + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
                     + "},\r\n"
                     + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
                     + "}\r\n";
                 File.WriteAllText(Path.Combine(GamesRoot, "instances", InstanceId + ".json"), instanceJson, new UTF8Encoding(false));
+                Say("会话参数: version=" + McVersion + " game_args=" + (quickPlay ? "quickPlayMultiplayer" : "server/port")
+                    + (offlineSocial ? " offlineSocial=true" : "")
+                    + " java=" + (chosenJava.Length > 0 ? chosenJava : "auto"));
 
                 // 任务栏必须在游戏启动前就处理掉：启动后再藏，第一帧已经带着任务栏进了画面。
                 if (!dry && taskbarMode.Length > 0)
