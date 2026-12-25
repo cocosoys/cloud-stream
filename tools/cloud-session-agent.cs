@@ -83,6 +83,42 @@ public static class CloudSessionAgent
     static string ClientDir { get { return Path.Combine(GamesRoot, "clients", ClientDirName); } }
     static string ClientVersionFile { get { return Path.Combine(ClientDir, "cloud-client.version"); } }
     static string RuntimeDir { get { return Path.Combine(GamesRoot, "runtime"); } }
+    // Java 运行时只认安装根下的 resources\java\jdk-<主版本>\，与客户端包运行目录互不混用。
+    static string JavaResourceDir { get { return Path.Combine(Root, "resources", "java"); } }
+
+    // ===== Java 运行时下发进度（独立于客户端包 Up*，两把锁分开，互不覆盖） =====
+    static object RjLock = new object();
+    static volatile bool RjRunning = false;
+    static string RjState = "idle";     // idle/queued/downloading/verifying/extracting/installing/done/failed
+    static long RjBytes = 0;
+    static long RjTotal = 0;
+    static int RjPercent = 0;
+    static long RjSpeed = 0;
+    static string RjError = "";
+    static int RjMajor = 0;
+    static string RjTargetDir = "";
+    static long RjStartedAt = 0;
+    static long RjFinishedAt = 0;
+
+    sealed class JavaMissingException : Exception
+    {
+        public int Major;
+        public List<int> Available;
+        public JavaMissingException(int major, List<int> available)
+            : base("云机缺少 Java " + major + " 运行时（目录 " + JavaResourceDir + "，已安装主版本：["
+                + string.Join(", ", ToStringArray(available)) + "]），请先在 ERP 下发对应 Java 运行时")
+        {
+            Major = major;
+            Available = available ?? new List<int>();
+        }
+    }
+
+    static string[] ToStringArray(List<int> nums)
+    {
+        var list = new List<string>();
+        if (nums != null) foreach (int n in nums) list.Add(n.ToString());
+        return list.ToArray();
+    }
 
     static void Say(string line)
     {
@@ -497,6 +533,119 @@ public static class CloudSessionAgent
         return fallback;
     }
 
+    static bool HasField(string json, string name)
+    {
+        return Regex.IsMatch(json ?? "", "\"" + Regex.Escape(name) + "\"\\s*:");
+    }
+
+    static string JsonUnescape(string raw)
+    {
+        if (string.IsNullOrEmpty(raw) || raw.IndexOf('\\') < 0) return raw ?? "";
+        var sb = new StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            if (c != '\\' || i + 1 >= raw.Length) { sb.Append(c); continue; }
+            char n = raw[++i];
+            switch (n)
+            {
+                case 'n': sb.Append('\n'); break;
+                case 'r': sb.Append('\r'); break;
+                case 't': sb.Append('\t'); break;
+                case 'u':
+                    if (i + 4 < raw.Length)
+                    {
+                        int code;
+                        if (int.TryParse(raw.Substring(i + 1, 4), System.Globalization.NumberStyles.HexNumber, null, out code))
+                        { sb.Append((char)code); i += 4; }
+                    }
+                    break;
+                default: sb.Append(n); break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// 取带转义的字符串字段（optionsExtra 换行、Windows 路径反斜杠等）。
+    static string FieldText(string json, string name)
+    {
+        var m = Regex.Match(json ?? "", "\"" + Regex.Escape(name) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        return m.Success ? JsonUnescape(m.Groups[1].Value) : "";
+    }
+
+    static bool BoolOr(string json, string name, bool fallback)
+    {
+        if (!HasField(json, name)) return fallback;
+        string v = Field(json, name).ToLowerInvariant();
+        if (v == "true" || v == "1") return true;
+        if (v == "false" || v == "0") return false;
+        return fallback;
+    }
+
+    static string JsonStr(string s)
+    {
+        return "\"" + Escape(s ?? "").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
+    }
+
+    /// 解析 JSON 字符串数组（支持引号/反斜杠/换行转义），用于服务端下发的 jvmArgs / gameArgs。
+    static List<string> ParseStringArray(string json, string name)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrEmpty(json)) return list;
+        var m = Regex.Match(json, "\"" + Regex.Escape(name) + "\"\\s*:\\s*\\[");
+        if (!m.Success) return list;
+        int i = m.Index + m.Length;
+        while (i < json.Length)
+        {
+            while (i < json.Length && (char.IsWhiteSpace(json[i]) || json[i] == ',')) i++;
+            if (i >= json.Length || json[i] == ']') break;
+            if (json[i] != '"') break;
+            i++;
+            var sb = new StringBuilder();
+            while (i < json.Length)
+            {
+                char c = json[i++];
+                if (c == '"') break;
+                if (c == '\\' && i < json.Length)
+                {
+                    char n = json[i++];
+                    switch (n)
+                    {
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 <= json.Length)
+                            {
+                                int code;
+                                if (int.TryParse(json.Substring(i, 4), System.Globalization.NumberStyles.HexNumber, null, out code))
+                                { sb.Append((char)code); i += 4; }
+                            }
+                            break;
+                        default: sb.Append(n); break;
+                    }
+                }
+                else sb.Append(c);
+            }
+            list.Add(sb.ToString());
+        }
+        return list;
+    }
+
+    static string ToJsonArray(List<string> items)
+    {
+        var parts = new List<string>();
+        if (items != null)
+        {
+            foreach (string s in items)
+            {
+                if (string.IsNullOrWhiteSpace(s)) continue;
+                parts.Add(JsonStr(s.Trim()));
+            }
+        }
+        return "[" + string.Join(", ", parts.ToArray()) + "]";
+    }
+
     static void Respond(HttpListenerContext ctx, int code, string json)
     {
         try
@@ -528,6 +677,10 @@ public static class CloudSessionAgent
             if (path == "/client/verify") { ClientVerify(ctx); return; }
             if (path == "/client/redeploy") { ClientRedeploy(ctx); return; }
             if (path == "/client/redeploy-status") { ClientRedeployStatus(ctx); return; }
+            if (path == "/runtime/java") { RuntimeJavaInfo(ctx); return; }
+            if (path == "/runtime/redeploy") { RuntimeJavaRedeploy(ctx); return; }
+            if (path == "/runtime/redeploy-status") { RuntimeJavaRedeployStatus(ctx); return; }
+            if (path == "/session/reconfigure") { SessionReconfigure(ctx); return; }
             Respond(ctx, 404, "{\"ok\":false,\"error\":\"not found\"}");
         }
         catch (Exception ex)
@@ -1074,6 +1227,435 @@ public static class CloudSessionAgent
         return 8;
     }
 
+    // ===== Java 运行时资源（只认 <安装根>\resources\java） =====
+
+    static string ReadReleaseRawVersion(string home)
+    {
+        try
+        {
+            string rel = Path.Combine(home, "release");
+            if (!File.Exists(rel)) return "";
+            foreach (string raw in File.ReadAllLines(rel))
+            {
+                string t = raw.Trim();
+                if (!t.StartsWith("JAVA_VERSION=", StringComparison.Ordinal)) continue;
+                return t.Substring("JAVA_VERSION=".Length).Trim().Trim('"');
+            }
+        }
+        catch (Exception) { }
+        return "";
+    }
+
+    /// 只从 release 文件解析真实主版本（1.8.0_xxx -> 8；17.0.2 -> 17），读不到返回 0，绝不猜。
+    static int ReadReleaseMajor(string home)
+    {
+        string v = ReadReleaseRawVersion(home);
+        if (v.Length == 0) return 0;
+        string[] parts = v.Split('.');
+        int n;
+        if (parts.Length > 0 && int.TryParse(parts[0], out n))
+        {
+            if (n == 1 && parts.Length > 1) int.TryParse(parts[1], out n);
+            if (n >= 5) return n;
+        }
+        return 0;
+    }
+
+    /// 返回 [home, javaExe, majorStr, versionStr]，按主版本升序、目录去重。
+    static List<string[]> ScanResourceJavas()
+    {
+        var byHome = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(JavaResourceDir)) return new List<string[]>();
+        var candidates = new List<string>();
+        candidates.Add(JavaResourceDir);
+        try
+        {
+            foreach (string d1 in Directory.GetDirectories(JavaResourceDir))
+            {
+                if (Path.GetFileName(d1).StartsWith(".") || Path.GetFileName(d1).Contains(".bak-")) continue;
+                candidates.Add(d1);
+                try { foreach (string d2 in Directory.GetDirectories(d1)) candidates.Add(d2); }
+                catch (Exception) { }
+            }
+        }
+        catch (Exception) { }
+        foreach (string home in candidates)
+        {
+            string key = home.TrimEnd('\\').ToLowerInvariant();
+            if (byHome.ContainsKey(key)) continue;
+            string exe = JavaExeInHome(home);
+            if (exe.Length == 0) continue;
+            int m = ReadReleaseMajor(home);
+            if (m <= 0) continue;
+            byHome[key] = new string[] { home, exe, m.ToString(), ReadReleaseRawVersion(home) };
+        }
+        var list = new List<string[]>(byHome.Values);
+        list.Sort(delegate(string[] a, string[] b) { return int.Parse(a[2]).CompareTo(int.Parse(b[2])); });
+        return list;
+    }
+
+    static List<int> ResourceJavaMajors()
+    {
+        var nums = new List<int>();
+        foreach (string[] item in ScanResourceJavas())
+        {
+            int m = int.Parse(item[2]);
+            if (!nums.Contains(m)) nums.Add(m);
+        }
+        nums.Sort();
+        return nums;
+    }
+
+    static string IntListJson(List<int> nums)
+    {
+        var parts = new List<string>();
+        if (nums != null) foreach (int n in nums) parts.Add(n.ToString());
+        return "[" + string.Join(", ", parts.ToArray()) + "]";
+    }
+
+    /// 服务端权威模式下唯一的 Java 查找口径：只认 resources\java 下 release 主版本严格相等的 JDK。
+    static string FindResourceJava(int major)
+    {
+        string exactFolder = Path.Combine(JavaResourceDir, "jdk-" + major);
+        if (Directory.Exists(exactFolder) && ReadReleaseMajor(exactFolder) == major)
+        {
+            string exe = JavaExeInHome(exactFolder);
+            if (exe.Length > 0) return exe;
+        }
+        foreach (string[] item in ScanResourceJavas())
+        {
+            if (int.Parse(item[2]) == major && File.Exists(item[1])) return item[1];
+        }
+        return "";
+    }
+
+    static string JavaMissingErrorJson(int major)
+    {
+        List<int> avail = ResourceJavaMajors();
+        string msg = "云机缺少 Java " + major + " 运行时：只认 " + Path.Combine(JavaResourceDir, "jdk-" + major)
+            + "（当前 resources\\java 下已安装主版本：[" + string.Join(", ", ToStringArray(avail)) + "]）。请在 ERP「Java 运行时」制品中下发对应版本后再启动。";
+        return "{\"ok\":false,\"code\":\"java_missing\",\"error\":\"" + Escape(msg) + "\""
+            + ",\"requiredMajor\":" + major + ",\"availableMajors\":" + IntListJson(avail)
+            + ",\"resourceDir\":\"" + Escape(JavaResourceDir) + "\"}";
+    }
+
+    static void RuntimeJavaInfo(HttpListenerContext ctx)
+    {
+        var items = new List<string>();
+        foreach (string[] item in ScanResourceJavas())
+        {
+            items.Add("{\"major\":" + item[2] + ",\"version\":\"" + Escape(item[3]) + "\""
+                + ",\"path\":\"" + Escape(item[1]) + "\",\"home\":\"" + Escape(item[0]) + "\""
+                + ",\"folder\":\"" + Escape(Path.GetFileName(item[0].TrimEnd('\\'))) + "\"}");
+        }
+        string json = "{\"ok\":true,\"resourceDir\":\"" + Escape(JavaResourceDir) + "\""
+            + ",\"exists\":" + (Directory.Exists(JavaResourceDir) ? "true" : "false")
+            + ",\"availableMajors\":" + IntListJson(ResourceJavaMajors())
+            + ",\"javas\":[" + string.Join(",", items.ToArray()) + "]"
+            + ",\"redeploy\":" + RuntimeProgressJson() + "}";
+        Respond(ctx, 200, json);
+    }
+
+    static string RuntimeProgressJson()
+    {
+        lock (RjLock)
+        {
+            return "{\"state\":\"" + RjState + "\",\"javaMajor\":" + RjMajor
+                + ",\"bytes\":" + RjBytes + ",\"total\":" + RjTotal
+                + ",\"percent\":" + RjPercent + ",\"speedBps\":" + RjSpeed
+                + ",\"error\":\"" + Escape(RjError) + "\""
+                + ",\"targetDir\":\"" + Escape(RjTargetDir) + "\""
+                + ",\"startedAt\":" + RjStartedAt + ",\"finishedAt\":" + RjFinishedAt + "}";
+        }
+    }
+
+    static void RuntimeJavaRedeployStatus(HttpListenerContext ctx)
+    {
+        Respond(ctx, 200, "{\"ok\":true,\"running\":" + (RjRunning ? "true" : "false")
+            + ",\"progress\":" + RuntimeProgressJson() + "}");
+    }
+
+    static void RuntimeJavaRedeploy(HttpListenerContext ctx)
+    {
+        string body = Body(ctx.Request);
+        int major = IntOr(Field(body, "javaMajor"), 0);
+        string url = FieldText(body, "url").Trim();
+        string sha = FieldText(body, "sha256").Trim().ToLowerInvariant();
+        bool force = BoolOr(body, "force", false);
+        if (major < 5 || major > 100)
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"javaMajor 不合法：\"" + major + "}"); return; }
+        if (!IsHttpUrl(url))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"url 必须以 http:// 或 https:// 开头\"}"); return; }
+        if (sha.Length > 0 && !Regex.IsMatch(sha, "^[0-9a-f]{64}$"))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"sha256 必须是 64 位十六进制\"}"); return; }
+
+        string targetDir = Path.Combine(JavaResourceDir, "jdk-" + major);
+        if (!force && Directory.Exists(targetDir) && ReadReleaseMajor(targetDir) == major
+            && JavaExeInHome(targetDir).Length > 0)
+        {
+            Respond(ctx, 200, "{\"ok\":true,\"alreadyInstalled\":true,\"state\":\"done\",\"javaMajor\":" + major
+                + ",\"path\":\"" + Escape(JavaExeInHome(targetDir)) + "\"}");
+            return;
+        }
+
+        lock (RjLock)
+        {
+            if (RjRunning)
+            {
+                Respond(ctx, 409, "{\"ok\":false,\"error\":\"已有 Java 运行时正在下发中（Java " + RjMajor + "），请等待完成后重试\",\"state\":\"" + RjState + "\"}");
+                return;
+            }
+            RjRunning = true;
+            RjMajor = major;
+            RjTargetDir = targetDir;
+            RjState = "queued";
+            RjError = "";
+            RjBytes = 0;
+            RjTotal = 0;
+            RjPercent = 0;
+            RjSpeed = 0;
+            RjStartedAt = NowSec();
+            RjFinishedAt = 0;
+        }
+        Say("java runtime redeploy queued: java " + major + " <- " + url + " -> " + targetDir);
+        Thread worker = new Thread(delegate() { RunRuntimeRedeploy(major, url, sha); });
+        worker.IsBackground = true;
+        worker.Start();
+        Respond(ctx, 202, "{\"ok\":true,\"accepted\":true,\"state\":\"queued\",\"javaMajor\":" + major + "}");
+    }
+
+    static void SetRjProgress(string state, long bytes, long total, string error)
+    {
+        lock (RjLock)
+        {
+            RjState = state;
+            RjError = error == null ? "" : error;
+            if (total > 0)
+            {
+                RjBytes = bytes;
+                RjTotal = total;
+                RjPercent = (int)Math.Min(100, bytes * 100 / total);
+            }
+            if (state == "done") RjPercent = 100;
+        }
+    }
+
+    static void RunRuntimeRedeploy(int major, string url, string sha)
+    {
+        string zipPart = Path.Combine(RuntimeDir, "java-" + major + ".zip.part");
+        string zipPath = Path.Combine(RuntimeDir, "java-" + major + ".zip");
+        string stageRoot = Path.Combine(RuntimeDir, "java-stage-" + major);
+        string targetDir = Path.Combine(JavaResourceDir, "jdk-" + major);
+        string backupDir = "";
+        try
+        {
+            Directory.CreateDirectory(RuntimeDir);
+            SetRjProgress("downloading", 0, 0, "");
+            DownloadRuntimeFile(url, zipPart);
+
+            SetRjProgress("verifying", RjBytes, RjTotal, "");
+            if (sha.Length > 0)
+            {
+                string got = Sha256File(zipPart);
+                if (got != sha) throw new Exception("sha256 校验失败：期望 " + sha + "，实际 " + got);
+            }
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+            File.Move(zipPart, zipPath);
+
+            SetRjProgress("extracting", 0, 0, "");
+            if (Directory.Exists(stageRoot)) DeleteTree(stageRoot);
+            Directory.CreateDirectory(stageRoot);
+            ExtractZipSafe(zipPath, stageRoot);
+
+            string bestHome = "";
+            int bestDepth = int.MaxValue;
+            var foundMajors = new List<int>();
+            foreach (string dir in Directory.GetDirectories(stageRoot, "*", SearchOption.AllDirectories))
+            {
+                string exe = JavaExeInHome(dir);
+                if (exe.Length == 0) continue;
+                int m = ReadReleaseMajor(dir);
+                if (m <= 0) m = ProbeJavaMajor(exe);
+                if (!foundMajors.Contains(m)) foundMajors.Add(m);
+                if (m != major) continue;
+                int depth = dir.Length - stageRoot.Length;
+                string name = Path.GetFileName(dir.TrimEnd('\\'));
+                if (string.Equals(name, "jdk-" + major, StringComparison.OrdinalIgnoreCase)) depth -= 100000;
+                if (bestHome.Length == 0 || depth < bestDepth) { bestHome = dir; bestDepth = depth; }
+            }
+            // 压缩包直接平铺（stageRoot 本身就是 JDK 根）
+            if (JavaExeInHome(stageRoot).Length > 0)
+            {
+                int m = ReadReleaseMajor(stageRoot);
+                if (m <= 0) m = ProbeJavaMajor(JavaExeInHome(stageRoot));
+                if (!foundMajors.Contains(m)) foundMajors.Add(m);
+                if (m == major) bestHome = stageRoot;
+            }
+            if (bestHome.Length == 0)
+            {
+                throw new Exception("JDK 包内未找到与预期主版本一致的 JDK：期望 Java " + major
+                    + "，包内探测到 [" + string.Join(", ", ToStringArray(foundMajors)) + "]，请核对 Java 主版本号或更换正确的 zip 包");
+            }
+
+            SetRjProgress("installing", 0, 0, "");
+            Directory.CreateDirectory(JavaResourceDir);
+            // 先把旧目标移开，成功后再清理，避免解压一半把可用 JDK 顶掉。
+            if (Directory.Exists(targetDir))
+            {
+                backupDir = targetDir + ".bak-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+                Directory.Move(targetDir, backupDir);
+            }
+            try
+            {
+                MoveOrCopyDirectory(bestHome, targetDir);
+                if (ReadReleaseMajor(targetDir) != major || JavaExeInHome(targetDir).Length == 0)
+                    throw new Exception("安装落盘后校验失败：" + targetDir);
+            }
+            catch (Exception ex)
+            {
+                if (Directory.Exists(targetDir)) { try { DeleteTree(targetDir); } catch (Exception) { } }
+                if (backupDir.Length > 0 && Directory.Exists(backupDir))
+                {
+                    try { Directory.Move(backupDir, targetDir); backupDir = ""; } catch (Exception) { }
+                }
+                throw ex;
+            }
+
+            try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch (Exception) { }
+            try { if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
+            if (backupDir.Length > 0 && Directory.Exists(backupDir))
+            {
+                try { DeleteTree(backupDir); } catch (Exception) { }
+            }
+            SetRjProgress("done", RjBytes, RjTotal > 0 ? RjTotal : RjBytes, "");
+            lock (RjLock) { RjPercent = 100; RjFinishedAt = NowSec(); }
+            Say("java runtime installed: Java " + major + " (" + ReadReleaseRawVersion(targetDir) + ") -> " + targetDir);
+        }
+        catch (Exception ex)
+        {
+            SetRjProgress("failed", RjBytes, RjTotal, ex.Message);
+            lock (RjLock) { RjFinishedAt = NowSec(); }
+            try { if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
+            Say("java runtime install failed: java " + major + " " + ex.Message);
+        }
+        finally
+        {
+            RjRunning = false;
+        }
+    }
+
+    static void DownloadRuntimeFile(string url, string part)
+    {
+        const int maxAttempts = 3;
+        Exception last = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                DownloadRuntimeOnce(url, part);
+                return;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                SetRjProgress("downloading", RjBytes, RjTotal, "第 " + attempt + " 次下载中断：" + ex.Message);
+                if (attempt < maxAttempts) Thread.Sleep(3000 * attempt);
+            }
+        }
+        throw last;
+    }
+
+    static void DownloadRuntimeOnce(string url, string part)
+    {
+        long existing = File.Exists(part) ? new FileInfo(part).Length : 0;
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.Timeout = 120000;
+        req.ReadWriteTimeout = 60000;
+        req.Headers["X-Cloud-Key"] = CloudKey;
+        if (existing > 0) req.AddRange(existing);
+        HttpWebResponse resp;
+        try { resp = (HttpWebResponse)req.GetResponse(); }
+        catch (WebException wex)
+        {
+            var r = wex.Response as HttpWebResponse;
+            if (r != null && (int)r.StatusCode == 416)
+            {
+                try { File.Delete(part); } catch (Exception) { }
+                throw new Exception("断点续传位置超出文件长度（416），已清除残卷将重试");
+            }
+            throw;
+        }
+        using (resp)
+        {
+            bool resumed = resp.StatusCode == HttpStatusCode.PartialContent;
+            if (!resumed) existing = 0;
+            long total = resp.ContentLength > 0 ? existing + resp.ContentLength : 0;
+            if (existing > 0 && total > 0 && existing >= total)
+            {
+                SetRjProgress("downloading", existing, total, "");
+                return; // part 已完整，直接复用
+            }
+            using (Stream input = resp.GetResponseStream())
+            using (var output = new FileStream(part, existing > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write))
+            {
+                byte[] buf = new byte[64 * 1024];
+                long done = existing;
+                long tick = Environment.TickCount;
+                long lastBytes = existing;
+                int n;
+                while ((n = input.Read(buf, 0, buf.Length)) > 0)
+                {
+                    output.Write(buf, 0, n);
+                    done += n;
+                    long now = Environment.TickCount;
+                    if (now - tick >= 500)
+                    {
+                        long speed = (done - lastBytes) * 1000L / Math.Max(1, now - tick);
+                        lock (RjLock) { RjSpeed = speed; RjBytes = done; RjTotal = total; RjPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 0; }
+                        tick = now;
+                        lastBytes = done;
+                    }
+                }
+                lock (RjLock) { RjBytes = done; RjTotal = total; RjPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 100; }
+            }
+        }
+    }
+
+    static void ExtractZipSafe(string zipPath, string destDir)
+    {
+        string baseFull = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        using (var archive = System.IO.Compression.ZipFile.OpenRead(zipPath))
+        {
+            foreach (var entry in archive.Entries)
+            {
+                string rel = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                string destFull = Path.GetFullPath(Path.Combine(destDir, rel));
+                if (!destFull.StartsWith(baseFull, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("压缩包含越界路径：" + entry.FullName);
+                if (rel.EndsWith(Path.DirectorySeparatorChar.ToString()) || entry.Name.Length == 0)
+                {
+                    Directory.CreateDirectory(destFull);
+                    continue;
+                }
+                string parent = Path.GetDirectoryName(destFull);
+                if (parent != null) Directory.CreateDirectory(parent);
+                using (Stream input = entry.Open())
+                using (var output = new FileStream(destFull, FileMode.Create, FileAccess.Write))
+                {
+                    input.CopyTo(output);
+                }
+            }
+        }
+    }
+
+    static void MoveOrCopyDirectory(string src, string dst)
+    {
+        try { Directory.Move(src, dst); return; }
+        catch (Exception) { }
+        CopyTree(src, dst);
+        DeleteTree(src);
+    }
+
     /** Prepare 阶段按目标版本校验/重选 Java，避免沿用旧实例的 JavaPath。 */
     static string ResolveJavaForTarget(string version)
     {
@@ -1204,6 +1786,290 @@ public static class CloudSessionAgent
         }
     }
 
+    // ===== 服务端权威运行参数计划（Prepare 与 /session/reconfigure 共用同一份生成逻辑） =====
+
+    sealed class RuntimePlan
+    {
+        public string OptionsText = "";
+        public string InstanceJson = "";
+        public string JavaExe = "";
+        public int JavaMajor = 0;
+        public int RequestedMajor = 0;
+        public int HeapMb = 2048;
+        public string GameArgsDesc = "";
+        public string JvmArgsJson = "[]";
+        public string GameArgsJson = "[]";
+    }
+
+    static void PutOption(List<string> keys, List<string> vals, string key, string val)
+    {
+        for (int i = 0; i < keys.Count; i++)
+        {
+            if (string.Equals(keys[i], key, StringComparison.Ordinal)) { vals[i] = val; return; }
+        }
+        keys.Add(key);
+        vals.Add(val);
+    }
+
+    static int ClampInt(int v, int min, int max) { return v < min ? min : (v > max ? max : v); }
+
+    /// <summary>
+    /// 按服务端下发参数生成 options.txt 与实例 JSON。
+    /// javaMajor &gt; 0 时为服务端权威模式：只认 resources\java 下主版本相等的 JDK，缺失抛 JavaMissingException。
+    /// body 带 jvmArgs / gameArgs 键时原样使用（含空数组），不带才回落旧版按版本推断（兼容老调用方）。
+    /// </summary>
+    static RuntimePlan BuildRuntimePlan(string body, string sessionId, string player,
+        string savesRel, string clientRel, bool allowLegacyJava)
+    {
+        var plan = new RuntimePlan();
+
+        string displayModel = Field(body, "displayModel");
+        bool fullscreen = !(displayModel.Length > 0
+            && displayModel.Equals("windowed", StringComparison.OrdinalIgnoreCase));
+        int guiScale = IntOr(Field(body, "displayGuiScale"), 0);
+        if (guiScale <= 0 || guiScale > 4) guiScale = 2;
+        int maxFps = IntOr(Field(body, "displayMaxFps"), 0);
+        if (maxFps <= 0 || maxFps > 260) maxFps = 120;
+        int winW = IntOr(Field(body, "displayWidth"), 0);
+        int winH = IntOr(Field(body, "displayHeight"), 0);
+        if (winW < 0) winW = 0;
+        if (winH < 0) winH = 0;
+
+        var optKeys = new List<string>();
+        var optVals = new List<string>();
+        PutOption(optKeys, optVals, "version", McVersion);
+        PutOption(optKeys, optVals, "fullscreen", fullscreen ? "true" : "false");
+        PutOption(optKeys, optVals, "renderDistance",
+            ClampInt(IntOr(Field(body, "optRenderDistance"), 8), 2, 64).ToString());
+        PutOption(optKeys, optVals, "guiScale", guiScale.ToString());
+        PutOption(optKeys, optVals, "fancyGraphics", BoolOr(body, "optFancyGraphics", true) ? "true" : "false");
+        PutOption(optKeys, optVals, "enableVsync", BoolOr(body, "optEnableVsync", false) ? "true" : "false");
+        PutOption(optKeys, optVals, "maxFps", maxFps.ToString());
+        // pauseOnLostFocus:false 是串流云机不失焦弹菜单的底线，管理员可在 ERP 显式改回 true。
+        PutOption(optKeys, optVals, "pauseOnLostFocus", BoolOr(body, "optPauseOnLostFocus", false) ? "true" : "false");
+        PutOption(optKeys, optVals, "onboardAccessibility", BoolOr(body, "optOnboardAccessibility", false) ? "true" : "false");
+        if (!fullscreen && winW > 0 && winH > 0)
+        {
+            PutOption(optKeys, optVals, "overrideWidth", winW.ToString());
+            PutOption(optKeys, optVals, "overrideHeight", winH.ToString());
+        }
+        string extra = FieldText(body, "optionsExtra");
+        if (extra.Length > 0)
+        {
+            foreach (string rawLine in Regex.Split(extra, "\\r?\\n"))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                int sep = line.IndexOf(':');
+                int eq = line.IndexOf('=');
+                if (sep < 0 || (eq >= 0 && eq < sep)) sep = eq;
+                if (sep <= 0) continue;
+                string key = line.Substring(0, sep).Trim();
+                string val = line.Substring(sep + 1).Trim().Replace("\r", "").Replace("\n", "");
+                if (!Regex.IsMatch(key, "^[A-Za-z0-9_]{1,64}$")) continue;
+                // version 与 fullscreen 归实例/显示模型管，避免两处打架导致 LWJGL 起不来。
+                if (key.Equals("version", StringComparison.OrdinalIgnoreCase)
+                    || key.Equals("fullscreen", StringComparison.OrdinalIgnoreCase)) continue;
+                PutOption(optKeys, optVals, key, val);
+            }
+        }
+        var optLines = new List<string>();
+        for (int i = 0; i < optKeys.Count; i++) optLines.Add(optKeys[i] + ":" + optVals[i]);
+        plan.OptionsText = string.Join("\r\n", optLines.ToArray()) + "\r\n";
+
+        int javaMajor = IntOr(Field(body, "javaMajor"), 0);
+        plan.RequestedMajor = javaMajor;
+        string chosenJava = "";
+        if (javaMajor > 0)
+        {
+            chosenJava = FindResourceJava(javaMajor);
+            if (chosenJava.Length == 0)
+                throw new JavaMissingException(javaMajor, ResourceJavaMajors());
+            plan.JavaMajor = javaMajor;
+        }
+        else if (!allowLegacyJava)
+        {
+            // reconfigure 未指定主版本时尽量沿用当前 Java，其次按 MC 版本推断。
+            string curJava = JavaPath.Length > 0 && File.Exists(JavaPath) ? JavaPath : "";
+            chosenJava = curJava.Length > 0 ? curJava : ResolveJavaForTarget(McVersion);
+            plan.JavaMajor = chosenJava.Length == 0 ? 0 : ProbeJavaMajor(chosenJava);
+        }
+        else
+        {
+            chosenJava = ResolveJavaForTarget(McVersion);
+            plan.JavaMajor = chosenJava.Length == 0 ? 0 : ProbeJavaMajor(chosenJava);
+        }
+        plan.JavaExe = chosenJava;
+
+        plan.HeapMb = ClampInt(IntOr(Field(body, "heapMb"), 2048), 256, 131072);
+        List<string> jvmList;
+        if (HasField(body, "jvmArgs"))
+        {
+            jvmList = ParseStringArray(body, "jvmArgs");
+        }
+        else
+        {
+            jvmList = new List<string>();
+            if (NeedsOfflineSocialBypass())
+            {
+                jvmList.Add("-Dminecraft.api.auth.host=https://authserver.mojang.com");
+                jvmList.Add("-Dminecraft.api.account.host=https://api.mojang.com");
+                jvmList.Add("-Dminecraft.api.session.host=https://sessionserver.mojang.com");
+                jvmList.Add("-Dminecraft.api.services.host=http://127.0.0.1:1");
+            }
+        }
+        plan.JvmArgsJson = ToJsonArray(jvmList);
+
+        List<string> gameList;
+        if (HasField(body, "gameArgs"))
+        {
+            gameList = ParseStringArray(body, "gameArgs");
+        }
+        else
+        {
+            int connectPort = GamePort > 0 ? GamePort : ServerPort;
+            gameList = new List<string>();
+            if (UsesQuickPlayArgs())
+            {
+                gameList.Add("--quickPlayMultiplayer");
+                gameList.Add(ServerHost + ":" + connectPort);
+            }
+            else
+            {
+                gameList.Add("--server");
+                gameList.Add(ServerHost);
+                gameList.Add("--port");
+                gameList.Add(connectPort.ToString());
+            }
+        }
+        plan.GameArgsJson = ToJsonArray(gameList);
+        plan.GameArgsDesc = string.Join(" ", gameList.ToArray());
+
+        int stopTimeout = ClampInt(IntOr(Field(body, "stopTimeoutSec"), 15), 1, 120);
+        int restartMax = ClampInt(IntOr(Field(body, "restartMax"), 0), 0, 10);
+        int restartBackoff = ClampInt(IntOr(Field(body, "restartBackoffSec"), 5), 1, 120);
+        bool verifyClasses = BoolOr(body, "verifyClasses", true);
+        bool extractNatives = BoolOr(body, "extractNatives", true);
+
+        string mainClass = FieldText(body, "mainClass").Trim();
+        string tweakClass = FieldText(body, "tweakClass").Trim();
+        string gameExtra = mainClass.Length > 0 ? ", \"main_class\": " + JsonStr(mainClass) : "";
+        gameExtra += tweakClass.Length > 0 ? ", \"tweak_class\": " + JsonStr(tweakClass) : "";
+
+        string javaPathJson = chosenJava.Replace("\\", "\\\\");
+        plan.InstanceJson = "{\r\n"
+            + "  \"schema\": 1,\r\n"
+            + "  \"name\": \"cloud session " + sessionId + "\",\r\n"
+            + "  \"client_dir\": \"" + clientRel.Replace("\\", "\\\\") + "\",\r\n"
+            + "  \"saves_dir\": \"" + savesRel.Replace("\\", "\\\\") + "\",\r\n"
+            + "  \"java\": {\"path\": \"" + javaPathJson + "\", \"major\": " + plan.JavaMajor
+            + ", \"heap_mb\": " + plan.HeapMb + ", \"jvm_args\": " + plan.JvmArgsJson
+            + ", \"verify_classes\": " + (verifyClasses ? "true" : "false")
+            + ", \"extract_natives\": " + (extractNatives ? "true" : "false") + "},\r\n"
+            + "  \"game\": {\"version\": " + JsonStr(McVersion) + ", \"player\": " + JsonStr(player)
+            + ", \"game_args\": " + plan.GameArgsJson + gameExtra + "},\r\n"
+            + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
+            + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
+            + "},\r\n"
+            + "  \"lifecycle\": {\"stop_timeout_sec\": " + stopTimeout + ", \"restart_max\": " + restartMax
+            + ", \"restart_backoff_sec\": " + restartBackoff + "}\r\n"
+            + "}\r\n";
+        return plan;
+    }
+
+    /// Prepare 前发现残留游戏进程时先停掉并等 stopped，避免旧实例吞掉本次新参数。dry 模式不动进程。
+    static bool StopLeftoverGameForPrepare(bool dry)
+    {
+        if (dry) return true;
+        if (GameState().Contains("\"state\":\"stopped\"")) return true;
+        Say("Prepare 前检测到游戏进程仍在运行，先执行 game/stop 并等待 stopped");
+        try { StreamControl("game/stop"); }
+        catch (Exception ex) { Say("Prepare 前 game/stop 异常（继续轮询等待）：" + ex.Message); }
+        for (int i = 0; i < 45; i++)
+        {
+            Thread.Sleep(1000);
+            if (GameState().Contains("\"state\":\"stopped\"")) return true;
+        }
+        return GameState().Contains("\"state\":\"stopped\"");
+    }
+
+    /// POST /session/reconfigure：保持会话号/玩家/工作区不变，重写实例 JSON 与 options.txt 后重启游戏。
+    static void SessionReconfigure(HttpListenerContext ctx)
+    {
+        string body = Body(ctx.Request);
+        string wantSession = Field(body, "sessionId");
+        lock (Gate)
+        {
+            if (CurrentSession.Length == 0 && File.Exists(SessionFile))
+            {
+                try
+                {
+                    string raw = File.ReadAllText(SessionFile).Trim();
+                    int bar = raw.IndexOf('|');
+                    if (bar > 0) { CurrentSession = raw.Substring(0, bar); Player = raw.Substring(bar + 1); }
+                    else if (raw.Length > 0) CurrentSession = raw;
+                }
+                catch (Exception) { }
+            }
+            if (CurrentSession.Length == 0)
+            { Respond(ctx, 409, "{\"ok\":false,\"code\":\"no_session\",\"error\":\"当前没有运行中的会话可重配\"}"); return; }
+            if (wantSession.Length > 0 && wantSession != CurrentSession)
+            { Respond(ctx, 409, "{\"ok\":false,\"code\":\"session_mismatch\",\"error\":\"会话号不匹配：当前会话为 " + CurrentSession + "\"}"); return; }
+
+            string taskbarMode = Field(body, "displayTaskbar").ToLowerInvariant();
+            if (taskbarMode != "auto" && taskbarMode != "always" && taskbarMode != "never") taskbarMode = "";
+
+            string savesRel = "saves/" + CurrentSession;
+            string clientRel = "clients/" + ClientDirName;
+            string instFile = Path.Combine(GamesRoot, "instances", InstanceId + ".json");
+            try
+            {
+                if (File.Exists(instFile))
+                {
+                    string oldJson = File.ReadAllText(instFile, Encoding.UTF8);
+                    var ms = Regex.Match(oldJson, "\"saves_dir\"\\s*:\\s*\"([^\"]+)\"");
+                    if (ms.Success && ms.Groups[1].Value.Length > 0) savesRel = ms.Groups[1].Value.Replace('/', '\\');
+                    var mc = Regex.Match(oldJson, "\"client_dir\"\\s*:\\s*\"([^\"]+)\"");
+                    if (mc.Success && mc.Groups[1].Value.Length > 0) clientRel = mc.Groups[1].Value.Replace('/', '\\');
+                }
+            }
+            catch (Exception) { }
+
+            string player = Player.Length > 0 ? Player : Field(body, "player");
+            RuntimePlan plan;
+            try { plan = BuildRuntimePlan(body, CurrentSession, player, savesRel, clientRel, true); }
+            catch (JavaMissingException jmx) { Respond(ctx, 409, JavaMissingErrorJson(jmx.Major)); return; }
+
+            try
+            {
+                string sessionDir = Path.Combine(GamesRoot, savesRel);
+                Directory.CreateDirectory(sessionDir);
+                File.WriteAllText(Path.Combine(sessionDir, "options.txt"), plan.OptionsText, new UTF8Encoding(false));
+                Directory.CreateDirectory(Path.Combine(GamesRoot, "instances"));
+                File.WriteAllText(instFile, plan.InstanceJson, new UTF8Encoding(false));
+                if (plan.JavaExe.Length > 0) JavaPath = plan.JavaExe;
+                Say("reconfigure 参数: session=" + CurrentSession + " java=" + plan.JavaExe
+                    + " heapMb=" + plan.HeapMb + " game_args=" + plan.GameArgsDesc);
+
+                if (taskbarMode.Length > 0)
+                {
+                    try { StreamControl("taskbar/" + taskbarMode); }
+                    catch (Exception ex) { Say("reconfigure taskbar 失败（不影响重启）：" + ex.Message); }
+                }
+                // stream-server restart 会先落 restarting.txt 标记，再停再读最新实例 JSON 启动。
+                StreamControl("game/restart");
+                SaveSession(CurrentSession, player);
+                Respond(ctx, 200, "{\"ok\":true,\"reconfigured\":true,\"session\":\"" + CurrentSession
+                    + "\",\"runtimeApplied\":true,\"java\":{\"major\":" + plan.JavaMajor
+                    + ",\"path\":" + JsonStr(plan.JavaExe) + "},\"heapMb\":" + plan.HeapMb + "}");
+            }
+            catch (Exception ex)
+            {
+                Respond(ctx, 500, "{\"ok\":false,\"error\":\"重配重启失败（实例文件已写入）：" + Escape(ex.Message) + "\"}");
+            }
+        }
+    }
+
     static void Prepare(HttpListenerContext ctx)
     {
         string body = Body(ctx.Request);
@@ -1249,23 +2115,6 @@ public static class CloudSessionAgent
         if (pkgTarget.Length > 0 && !Regex.IsMatch(pkgTarget, "^[A-Za-z0-9._-]{1,64}$"))
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid clientTargetDir\"}"); return; }
 
-        // 显示参数由平台每次 prepare 下发（全局默认 + 这台机器的覆盖，ERP 可改）。
-        // 历史上这里是硬编码 windowed + fullscreen:false，导致 1.12.2 永远带标题栏与
-        // 16px 边框；现在形态由业务侧决定，云机只负责在启动前落盘。
-        // 平台没下发（老服务端/字段缺失）时按真全屏处理：窗口化只是调试选项，不能是默认结果。
-        string displayModel = Field(body, "displayModel");
-        bool fullscreen = !(displayModel.Length > 0
-            && displayModel.Equals("windowed", StringComparison.OrdinalIgnoreCase));
-        int guiScale = IntOr(Field(body, "displayGuiScale"), 0);
-        if (guiScale <= 0 || guiScale > 4) guiScale = 2;
-        int maxFps = IntOr(Field(body, "displayMaxFps"), 0);
-        if (maxFps <= 0 || maxFps > 260) maxFps = 120;
-        // 0 = 跟随串流分辨率：1.12.2 的 LWJGL2 会把 --width/--height 当客户区，再叠
-        // 16px 边框 + 20px 标题栏，填满 1920×1080 反而越界，这正是"标题栏+任务栏露出来"的根因。
-        int winW = IntOr(Field(body, "displayWidth"), 0);
-        int winH = IntOr(Field(body, "displayHeight"), 0);
-        if (winW < 0) winW = 0;
-        if (winH < 0) winH = 0;
         string taskbarMode = Field(body, "displayTaskbar").ToLowerInvariant();
         if (taskbarMode != "auto" && taskbarMode != "always" && taskbarMode != "never") taskbarMode = "";
 
@@ -1311,14 +2160,23 @@ public static class CloudSessionAgent
                 return;
             }
 
+            // 先按服务端参数生成运行计划：Java 缺失直接 409 提示，不清理旧工作区、不动游戏进程。
+            RuntimePlan plan;
+            try { plan = BuildRuntimePlan(body, sessionId, player, "saves/" + sessionId, "clients/" + ClientDirName, true); }
+            catch (JavaMissingException jmx) { Respond(ctx, 409, JavaMissingErrorJson(jmx.Major)); return; }
+
+            // 非 dry 且旧游戏进程还在跑（例如代理重启后残留）：先停干净再写新配置启动。
+            if (!StopLeftoverGameForPrepare(dry))
+            {
+                Respond(ctx, 409, "{\"ok\":false,\"code\":\"game_still_running\",\"error\":\"上一轮游戏进程停止超时（45 秒），请先强制结束游戏后重试\"}");
+                return;
+            }
+
             string clientDir = ClientDir;
             string savesRoot = Path.Combine(GamesRoot, "saves");
             string sessionDir = Path.Combine(savesRoot, sessionId);
             try
             {
-                // 每次 prepare 先扫掉残留会话目录：上一轮如果收尾被打断（进程被杀、代理重启），
-                // 这些目录没人认领，会一直占着几十 MB；默认包 default 必须保留。
-                // saves 根目录可能还没被建出来（首次使用前的全新安装），先自举再扫。
                 Directory.CreateDirectory(savesRoot);
                 foreach (var dir in Directory.GetDirectories(savesRoot))
                 {
@@ -1329,67 +2187,17 @@ public static class CloudSessionAgent
                 if (Directory.Exists(sessionDir)) DeleteTree(sessionDir);
                 Directory.CreateDirectory(sessionDir);
                 CopyTree(Path.Combine(clientDir, "mods"), Path.Combine(sessionDir, "mods"));
-                File.WriteAllText(Path.Combine(sessionDir, "options.txt"),
-                    // pauseOnLostFocus:false —— 云机窗口永远不是"用户焦点"，默认值 true 会让游戏
-                    // 一失焦就弹 Game Menu，串流画面永远停在菜单上（1.12.2/1.20.1 实测都这样）
-                    // fullscreen 由平台下发。override* 只给 windowed 写：真全屏下 MC 完全忽略它，
-                    // 落一份"看起来会生效、实际不生效"的尺寸只会让后来人对着一份假参数排查。
-                    "version:" + McVersion + "\r\n"
-                    + "fullscreen:" + (fullscreen ? "true" : "false") + "\r\n"
-                    + "renderDistance:8\r\n"
-                    + "guiScale:" + guiScale + "\r\n"
-                    + "fancyGraphics:true\r\n"
-                    + "enableVsync:false\r\n"
-                    + "maxFps:" + maxFps + "\r\n"
-                    + "pauseOnLostFocus:false\r\n"
-                    + "onboardAccessibility:false\r\n"
-                    + ((!fullscreen && winW > 0 && winH > 0)
-                        ? "overrideWidth:" + winW + "\r\noverrideHeight:" + winH + "\r\n"
-                        : ""), new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(sessionDir, "options.txt"), plan.OptionsText, new UTF8Encoding(false));
                 // log4j 永远写 cwd（=客户端目录），每会话清一次，避免跨会话串日志
                 var logDir = Path.Combine(clientDir, "logs");
                 if (Directory.Exists(logDir)) DeleteTree(logDir);
 
-                int connectPort = GamePort > 0 ? GamePort : ServerPort;
-                bool quickPlay = UsesQuickPlayArgs();
-                bool offlineSocial = NeedsOfflineSocialBypass();
-                string gameArgsJson = quickPlay
-                    ? "[\"--quickPlayMultiplayer\", \"" + ServerHost + ":" + connectPort + "\"]"
-                    : "[\"--server\", \"" + ServerHost + "\", \"--port\", \"" + connectPort + "\"]";
-                // 1.16–1.19 纯离线模式：authlib 的 EnvironmentParser 要求四个 host 属性
-                // 同时存在才会启用 properties 环境，否则会整组忽略并回到 PROD。
-                string jvmArgsJson = offlineSocial
-                    ? ", \"jvm_args\": ["
-                      + "\"-Dminecraft.api.auth.host=https://authserver.mojang.com\", "
-                      + "\"-Dminecraft.api.account.host=https://api.mojang.com\", "
-                      + "\"-Dminecraft.api.session.host=https://sessionserver.mojang.com\", "
-                      + "\"-Dminecraft.api.services.host=http://127.0.0.1:1\"]"
-                    : "";
-                // 目标版本决定 Java：优先校验当前 JavaPath，不满足则从本机候选里重选；
-                // 找不到时留空交给 stream-server 按版本 json 的 javaVersion 自己挑。
-                string chosenJava = ResolveJavaForTarget(McVersion);
-                if (!dry) JavaPath = chosenJava;
-                string instanceJson = "{\r\n"
-                    + "  \"schema\": 1,\r\n"
-                    + "  \"name\": \"cloud session " + sessionId + "\",\r\n"
-                    + "  \"client_dir\": \"clients/" + ClientDirName + "\",\r\n"
-                    + "  \"saves_dir\": \"saves/" + sessionId + "\",\r\n"
-                    + "  \"java\": {\"path\": \"" + chosenJava.Replace("\\", "\\\\") + "\", \"major\": "
-                    // chosenJava 为空 = 让 stream-server 按版本 json 的 javaVersion 自己挑；
-                    // 此时不能顺手写一个 8，那会把 1.20+ 的客户端钉死在 Java 8 上。
-                    + (chosenJava.Length == 0 ? 0 : ProbeJavaMajor(chosenJava)) + ", \"heap_mb\": 2048" + jvmArgsJson + "},\r\n"
-                    // <1.20 用 --server/--port；1.20+ 只认 --quickPlayMultiplayer（26.4 也已验证）。
-                    // 旧版本 joptsimple 遇到未知参数会直接退出，所以必须按版本分流。
-                    + "  \"game\": {\"version\": \"" + McVersion + "\", \"player\": \"" + player + "\", \"game_args\": " + gameArgsJson + "},\r\n"
-                    + "  \"display\": {\"model\": \"" + (fullscreen ? "exclusive" : "windowed") + "\""
-                    + (winW > 0 && winH > 0 ? ", \"width\": " + winW + ", \"height\": " + winH : "")
-                    + "},\r\n"
-                    + "  \"lifecycle\": {\"stop_timeout_sec\": 15, \"restart_max\": 0}\r\n"
-                    + "}\r\n";
-                File.WriteAllText(Path.Combine(GamesRoot, "instances", InstanceId + ".json"), instanceJson, new UTF8Encoding(false));
-                Say("会话参数: version=" + McVersion + " game_args=" + (quickPlay ? "quickPlayMultiplayer" : "server/port")
-                    + (offlineSocial ? " offlineSocial=true" : "")
-                    + " java=" + (chosenJava.Length > 0 ? chosenJava : "auto"));
+                if (!dry && plan.JavaExe.Length > 0) JavaPath = plan.JavaExe;
+                Directory.CreateDirectory(Path.Combine(GamesRoot, "instances"));
+                File.WriteAllText(Path.Combine(GamesRoot, "instances", InstanceId + ".json"), plan.InstanceJson, new UTF8Encoding(false));
+                Say("会话参数(服务端下发): version=" + McVersion + " game_args=" + plan.GameArgsDesc
+                    + " heapMb=" + plan.HeapMb
+                    + " java=" + (plan.JavaExe.Length > 0 ? plan.JavaExe : "stream-server auto"));
 
                 // 任务栏必须在游戏启动前就处理掉：启动后再藏，第一帧已经带着任务栏进了画面。
                 if (!dry && taskbarMode.Length > 0)
@@ -1403,6 +2211,8 @@ public static class CloudSessionAgent
                 if (!dry) SaveSession(sessionId, player);
                 Respond(ctx, 200, "{\"ok\":true,\"session\":\"" + sessionId + "\",\"dry\":" + (dry ? "true" : "false")
                     + ",\"version\":\"" + Escape(localVersion) + "\""
+                    + ",\"runtimeApplied\":true,\"java\":{\"major\":" + plan.JavaMajor
+                    + ",\"path\":" + JsonStr(plan.JavaExe) + "},\"heapMb\":" + plan.HeapMb
                     + ",\"updated\":" + (localVersion != wantVersion && wantVersion.Length > 0 ? "true" : "false") + "}");
             }
             catch (Exception ex)
