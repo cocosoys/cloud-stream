@@ -374,7 +374,7 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 4. 「云机归属」列变成「**已绑定** + 机器名」；「运行状态」列一轮探针（约 90 s）后变「在线」；
 5. （建议）重启一次云机 stream-server 完成启动上报（`schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv`，见 §3.6）：上报成功后设备记录补上 `tls_cert_sha256` / `tls_cert_subject`，探针自动改为按证书指纹 pin。刚重启的一瞬间偶尔会有一轮「不可达：connect timed out」，下一轮自动恢复在线，不用处理。
 
-如果「云机归属」仍是「未绑定」：点该行的「绑定」重发；或点「密钥」查看 / 更新共享密钥；「解约」用于把机器让给别人（会通知云机清空归属）。绑定报错先看 §7 对应行：页面提示 `Unexpected end of file from server` / `PKIX path building failed`，多半是插件不含 trust-all 默认 true 的改动（需 ≥ e2bae1c）；云机 `state\binding.json` 的 `sync_error` 是 `HTTP 426 Upgrade Required`，则是 SOYS 网关 TLS 强制策略还没关（§2.1）。
+如果「云机归属」仍是「未绑定」：点该行的「绑定」重发；或点「密钥」查看 / 更新共享密钥；「解约」用于把机器让给别人（会通知云机清空归属；**解约后再绑出新口令，要在云机重启一次 agent 才会认新口令**，见 §7）。绑定报错先看 §7 对应行：页面提示 `Unexpected end of file from server` / `PKIX path building failed`，多半是插件不含 trust-all 默认 true 的改动（需 ≥ e2bae1c）；云机 `state\binding.json` 的 `sync_error` 是 `HTTP 426 Upgrade Required`，则是 SOYS 网关 TLS 强制策略还没关（§2.1）。
 「运行状态」列取值：在线 / 离线 / 健康异常（8080 通但 health 503）/ 密钥不符（401）/ 未探测。
 
 ### 4.4 下发客户端包到云机
@@ -487,6 +487,7 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 | 新增云机保存时报 `云机未接受绑定：SocketException: Unexpected end of file from server`，刷新又提示 `TLS 证书校验失败：PKIX path building failed` | `trust-all` 还是旧默认 `false`：探针用系统信任库校云机自签证书（SAN 只有主机名 / `127.0.0.1`）必然失败；绑定控制通道又降级到明文 http 打 TLS 端口，错误被掩盖成 EOF | 换 WebGame `≥ e2bae1c`（`trust-all` 默认真、`public-base` 留空自动探测内网 IPv4）；重启 MC 服务器后到「核心配置」确认 `cloud.probe.trust-all: true`、启动日志「实际对外主机」是内网 IP 而不是 `127.0.0.1` |
 | 绑定回调失败，云机 `state\binding.json` 里 `sync_error = HTTP 426 Upgrade Required`；ERP 台账无记录、`cloud_key` 为空；云机日志刷 `progress push failed ... (426)` | SOYS 网关默认开着 TLS 强制策略（`gateway/policies/tls.yml`），挡掉云机只带 `X-Cloud-Key` 的明文回调 | 按 §2.1 把 `plugins/SOYSHTTPOverMC/gateway/policies/tls.yml` 的 `enabled` 改 `false` 并完整重启 MC 服务器；若之前半绑定过，先在 ERP 点「解约」再点「绑定」 |
 | 绑定成功、设备在线，但设备记录 `tls_cert_sha256` 一直为空 | stream-server 是在绑定之前启动的，启动上报当时 `mc_report_url` 为空被跳过（上报只在进程启动时跑一次） | 绑定后重启一次云机 stream-server（`schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv`）或等 ERP 机器参数保存后的重启，让 `启动上报成功` 出现 |
+| 「解约」后重新绑定，ERP 下发更新 / 启动会话报 `401 unauthorized`（或运行状态「密钥不符」） | `cloud-session-agent` 只在启动时读一次 `state\binding.json` 的口令；重新绑定会换新口令，旧进程还拿着上一把 | 云机上重启 agent：`Stop-Process -Name cloud-session-agent -Force`（计划任务 `MCStreamAgent` 每分钟会自动拉起，等 ≤1 分钟；想立刻起就再 `schtasks /Run /TN MCStreamAgent`）。全新安装首次绑定不受影响：未绑定前 agent 拿不到口令会自己退出，计划任务每分钟重试，绑定后下一次触发（≤1 分钟）自动带着新口令起来 |
 | ERP 运行状态「健康异常」 | 8080 通但 `/api/v1/health` 返回 503 | 桌面会话 / 编码器没起来：`quser`、看 `stream-server.log` |
 | ERP 点启动「操作失败」/ 404 | `game = false`，或 `game_instance` 为空（还没下发客户端），或 `clients\` 为空 | `stream-config.toml` 设 `game = true`；按 §4.4 下发客户端 |
 | 提示 `java_missing` | `resources\java\jdk-<主版本>\` 不存在 | §4.5 下发 Java 运行时；或核对运行参数里的 Java 主版本 |
