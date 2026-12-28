@@ -3,14 +3,14 @@
 > 面向：第一次部署这套系统的人（MC 服管理员 / 运维）。
 > 读完能做到：**MC 服务器装好 WebGame 插件 → ERP 里接入并管理云机 → Windows 云机装好 cloud-stream → 玩家在浏览器里点一下就能看到云机里的 MC 客户端自动启动并进入服务器**。
 >
-> 适用版本：WebGame `master ≥ c6952c1`（含「ERP 下发 Java 运行时与运行参数 / 保存并重启遮罩」），cloud-stream `web-game ≥ 393f2c8`（含 `cloud-session-agent` 与 JDK 下发）。
+> 适用版本：WebGame `master ≥ e2bae1c`（含「ERP 下发 Java 运行时与运行参数 / 保存并重启遮罩」，以及 `tunnel.public-base` 留空自动探测内网 IPv4、`cloud.probe.trust-all` 默认 `true`），cloud-stream `web-game ≥ 393f2c8`（含 `cloud-session-agent` 与 JDK 下发）。
 > 更细的云机原理与排障：cloud-stream 仓库 `docs/deploy-new-host.md`、`docs/operations-install.md`、`docs/runtime-assets.md`、`docs/game-hosting.md`、`docs/binding-and-quality.md`、`docs/configuration.md`。
 
 ---
 
 ## 快速路径（先看这 6 步）
 
-1. **MC 服务器**：把 `WebGame-*.jar` + `SOYSHTTPOverMC-*.jar` 放进 `plugins/`，重启服务器。
+1. **MC 服务器**：把 `WebGame-*.jar` + `SOYSHTTPOverMC-*.jar` 放进 `plugins/`，重启服务器；首次启动后按 §2.1 把 `plugins/SOYSHTTPOverMC/gateway/policies/tls.yml` 的 `enabled` 改成 `false` 再重启一次（否则云机绑定回调会被挡在 HTTP 426）。
 2. **云机**：双击 `cloud-stream-setup.exe` 装好（默认 `C:\Program Files\cloud-stream`）。
 3. **ERP**：「客户端管理」上传两个制品——「云游戏客户端」zip、对应主版本的「Java 运行时」zip。
 4. **ERP**：「云游戏设备 → 新增」填 `设备地址 = https://<云机IP>:8080` 并选客户端包，**保存即自动绑定**。
@@ -122,6 +122,11 @@
 - `SOYSHTTPOverMC` 是 **depend（硬依赖）**：没有它就没有 `/erp/*` 网关与同端口转播，插件不会启动。
 - `MCERP` 是 **softdepend**：不装时页面与会话端点照常工作，只是 ERP 左侧不会多出「网页游戏」菜单。
 - 替换 jar 后**完整重启**服务器（不要 `/reload`）。
+- **SOYS 网关的 TLS 强制策略要关掉**（默认开着会把云机的绑定回调挡在 `HTTP 426 Upgrade Required`）：
+  1. 首次启动让 SOYS 生成 `plugins/SOYSHTTPOverMC/gateway/` 后，打开 `gateway/policies/tls.yml`；
+  2. 把 `enabled: true` 改成 `enabled: false`（保存）；
+  3. 完整重启一次服务器。
+  - 原因：云机绑定 / 拉配置 / 上报只走明文 `http://`（`POST /api/plugins/WebGame/cloud/bind`、`GET /cloud/profile`、`POST /cloud/report`），只带 `X-Cloud-Key` 不带 SOYS 登录态；SOYS 默认的 TLS 策略对「未认证 + 明文」请求一律回 `426` 并把地址改写成 https。表现是云机响应里 `sync_error = 同步口令失败/被拒：HTTP 426 {"msg":"Upgrade Required..."}`，ERP 台账 `cloud-bindings.yml` 没有记录、设备记录 `cloud_key` 为空、agent 日志反复刷 `progress push failed ... (426)`。
 
 ### 2.2 验证插件已加载
 
@@ -133,11 +138,11 @@
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `tunnel.public-base` | `""` | 对外访问基址（反代 / CDN / 外网域名时填，如 `https://game.example.com`）；留空 = 用 `server-ip:server-port` |
+| `tunnel.public-base` | `""` | 对外访问基址（反代 / CDN / 外网域名时填，如 `https://game.example.com`）。**留空时自动探测本机内网 IPv4**：`server-ip` 为空 / `0.0.0.0` / `::` 时取路由出口网卡地址（取不到再枚举 site-local IPv4，如 `http://192.168.59.129:25574`），都取不到才回退 `127.0.0.1`。启动日志会打印「未配置 tunnel.public-base：…实际对外主机：x.x.x.x」，云机回调就是打到这个地址，首次绑定前先看一眼 |
 | `cloud.heartbeat-seconds` / `cloud.ttl-seconds` | 90 / 270 | 设备健康探针周期 / 判离线阈值 |
 | `cloud.session-agent-port` | 8090 | 云机上 cloud-session-agent 的端口（改了要同步改云机防火墙） |
 | `cloud.same-port-relay` | true | 同端口转播（玩家只访问 MC 端口，不必给云机单独做映射）；关闭则跳转到设备地址 |
-| `cloud.probe.trust-all` | false | 云机自签证书：绑定后 WebGame 会固定该机证书指纹；如仍报 TLS 校验失败再考虑 true（放弃身份校验）或配 `trust-store` |
+| `cloud.probe.trust-all` | true | 默认 **true**：云机自签证书的 SAN 只有本机名 / `127.0.0.1`，不含内网 IP，首次探测用系统信任库必然报 `PKIX path building failed`。开着时探针不校验证书链；等云机上报证书指纹后（见 §4.3 第 5 条）探针自动切为按指纹 pin，不再依赖 trust-all。要严格校验就改 `false` 并配 `trust-store` |
 | `cloud.reveal.startup-timeout-seconds` | 180 | 客户端起来后等「云机进服」的兜底超时 |
 | `cloud.reveal.min-hold-seconds` | 15 | 进服后至少再压多久才揭幕 |
 | `cloud.heartbeat.timeout-seconds` | 30 | 浏览器心跳超时（玩家关页判离）；页面切后台会被节流，觉得误杀就调到 90–120 |
@@ -258,7 +263,7 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 
 - 全新装完、**还没在 ERP 里绑定/下发客户端**之前，`--selfcheck` 出现几条 FAIL（如 `game_instance 为空`、`clients\ 下还没有客户端`）是**预期**的——继续第 4 节，完成后再跑一次应为 `0 FAIL`。
 - 浏览器打开 `https://<云机IP>:8080/`：自签证书会提示「不安全」，点「高级 → 继续前往」；能看到桌面即推流正常。
-- 绑定之后可再验 agent：`curl.exe -H "X-Cloud-Key: <共享密钥>" http://<云机IP>:8090/session/status`。`<共享密钥>` 就是云机 `stream-config.toml` 的 `auth_token`（绑定成功后自动写入；之前为空，agent 会拒绝请求）。
+- 绑定之后可再验 agent：`curl.exe -H "X-Cloud-Key: <共享密钥>" http://<云机IP>:8090/session/status`。`<共享密钥>` 取自云机 `state\binding.json` 的 `token` 字段（同一串也回写在 ERP 设备记录的 `cloud_key`）。绑定成功后即刻生效，**不写回** `stream-config.toml`。
 
 ### 3.6 `stream-config.toml` 常用键
 
@@ -278,11 +283,16 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 | `taskbar` | `'auto'` | 任务栏：`auto` 跟 kiosk / `always` 有画面就藏 / `never` 不动 |
 | `kiosk` / `kiosk_autolock` / `kiosk_policy` / `kiosk_hook` | true | 锁桌面（kiosk）四件套 |
 | `tls_cert` / `tls_key` | `cert.pem` / `key.pem` | 自签证书；换机器 IP 后重签（见 `deploy-new-host.md` §3.0） |
-| `auth_token` | （绑定后写入） | 共享密钥。WebGame 探针与控制用它，即 `X-Cloud-Key` |
-| `mc_report` | true | 云机主动向 MC 服务器报到 |
-| `mc_report_url` / `mc_report_key` | （绑定后写入） | **不要手写**，由绑定流程写入 |
+| `auth_token` | （绑定后生效，不写回文件） | 共享密钥。WebGame 探针与控制用它，即 `X-Cloud-Key` / `Authorization: Bearer`。绑定时生成后运行时直接接管（文件里那行保持注释即可）；如果文件里手工写了值，则以文件为准 |
+| `mc_report` | true | 云机主动向 MC 服务器报到（启动上报） |
+| `mc_report_url` / `mc_report_key` | （绑定后写入） | **不要手写**：绑定时 `mc_report_url` 自动改写为 `<服务器地址>/api/plugins/WebGame/cloud/report`；`mc_report_key` 留空时回退用绑定口令 |
 | `game_instance` | （自举） | 实例 id；ERP 下发客户端后自举生成，一般不用手改 |
 
+- **绑定后要重启一次 stream-server**：启动上报（版本 / 是否 https / 证书指纹 → WebGame）只在进程启动时跑一次；绑定前起的进程当时 `mc_report_url` 还是空，会跳过上报。绑定成功后重启一次即可补报，设备记录随之补上 `tls_cert_sha256` / `tls_cert_subject`，探针从 trust-all 改走指纹 pin：
+  ```powershell
+  schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv
+  ```
+  验证：`stream-server.log` 出现 `启动上报成功：.../api/plugins/WebGame/cloud/report -> HTTP 200`，或 ERP 设备记录的 `last_report` / `tls_cert_sha256` 已有值。
 - 修改方式：ERP「云游戏设备 → 更多操作 → 机器参数」可直接读写（布局类 `dist` / 证书 / 游戏根 与派生类 `mc_report_url` 只读）；或直接编辑 `stream-config.toml`。
 - 改完要重启任务才生效：
   ```powershell
@@ -359,11 +369,12 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 保存后会发生什么：
 
 1. 设备写入 `plugins/WebGame/data/cloud-clients.yml`，列表出现该行；
-2. 前端**自动发起绑定**：WebGame 调云机 `https://<云机>:8080/api/v1/control/binding/request`（http/https 互通）→ 云机生成 32 位共享密钥并回调 MC 服务器 `POST /api/plugins/WebGame/cloud/bind`；
-3. 台账 `plugins/WebGame/data/cloud-bindings.yml` 记录绑定；`cloud_key` 回写进设备记录；云机侧写入 `state\binding.json` 并把 `auth_token` / `mc_report_url` 等派生键落到 `stream-config.toml`；
-4. 「云机归属」列变成「**已绑定** + 机器名」；「运行状态」列一轮探针后变「在线」。
+2. 前端**自动发起绑定**：WebGame 调云机 `https://<云机>:8080/api/v1/control/binding/request`（http/https 互通）→ 云机生成 32 位共享密钥并回调 MC 服务器 `POST /api/plugins/WebGame/cloud/bind`（**云机只会用 `http://` 明文回调**，回调地址取 `tunnel.public-base`，留空时自动探测本机内网 IPv4；SOYS 的 TLS 强制策略必须已按 §2.1 关掉，否则这一步会被 `426 Upgrade Required` 挡掉）；
+3. 台账 `plugins/WebGame/data/cloud-bindings.yml` 记录绑定；`cloud_key` 回写进设备记录；云机侧写入 `state\binding.json` 并把 `mc_report_url` 改写进 `stream-config.toml`（共享密钥 `auth_token` **不写回文件**，运行时按 `state\binding.json` 的口令即刻生效）；
+4. 「云机归属」列变成「**已绑定** + 机器名」；「运行状态」列一轮探针（约 90 s）后变「在线」；
+5. （建议）重启一次云机 stream-server 完成启动上报（`schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv`，见 §3.6）：上报成功后设备记录补上 `tls_cert_sha256` / `tls_cert_subject`，探针自动改为按证书指纹 pin。刚重启的一瞬间偶尔会有一轮「不可达：connect timed out」，下一轮自动恢复在线，不用处理。
 
-如果「云机归属」仍是「未绑定」：点该行的「绑定」重发；或点「密钥」查看 / 更新共享密钥；「解约」用于把机器让给别人（会通知云机清空归属）。
+如果「云机归属」仍是「未绑定」：点该行的「绑定」重发；或点「密钥」查看 / 更新共享密钥；「解约」用于把机器让给别人（会通知云机清空归属）。绑定报错先看 §7 对应行：页面提示 `Unexpected end of file from server` / `PKIX path building failed`，多半是插件不含 trust-all 默认 true 的改动（需 ≥ e2bae1c）；云机 `state\binding.json` 的 `sync_error` 是 `HTTP 426 Upgrade Required`，则是 SOYS 网关 TLS 强制策略还没关（§2.1）。
 「运行状态」列取值：在线 / 离线 / 健康异常（8080 通但 health 503）/ 密钥不符（401）/ 未探测。
 
 ### 4.4 下发客户端包到云机
@@ -444,12 +455,14 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 - [ ] `(Get-Process stream-server).SessionId` 为 1（交互桌面）
 - [ ] 浏览器 `https://<云机IP>:8080/` 能出桌面
 - [ ] `https://<云机IP>:8080/api/v1/health` 返回 `ok: true`（绑定后带 `X-Cloud-Key` / `Authorization: Bearer`）
-- [ ] `curl.exe -H "X-Cloud-Key: <auth_token>" http://<云机IP>:8090/session/status` 有应答
+- [ ] `curl.exe -H "X-Cloud-Key: <state\binding.json 里的 token>" http://<云机IP>:8090/session/status` 有应答
 
 **ERP**
 
 - [ ] 「客户端管理」里有云游戏客户端制品（MC 版本回显正确）和对应 Java 主版本的 Java 运行时制品
 - [ ] 「云游戏设备」该行：运行状态=在线、云机归属=已绑定、MC 版本有值
+- [ ] 绑定台账 `plugins/WebGame/data/cloud-bindings.yml` 有该机记录，设备记录 `cloud_key` 非空
+- [ ] 重启过一次云机 stream-server 后，设备记录 `tls_cert_sha256` / `last_report` 有值（探针已切指纹 pin）
 - [ ] 「更多操作 → 运行参数」检测云机 Java：已安装含所需主版本
 
 **端到端**
@@ -470,7 +483,10 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 | 别的机器 `curl -k https://<云机IP>:8080` 超时 | 入站规则没建上 | 管理员运行 `<安装根>\stream-setting.exe --inbound` |
 | 浏览器进 8080 提示隐私错误 | 自签证书 | 点「高级 → 继续前往」；换机器 IP 后重签证书 |
 | ERP 运行状态「离线」 | 网络不通 / 未装 / 未被探测 | 看该行「原因」列；先确认云机 8080 可达；点「刷新」 |
-| ERP 运行状态「密钥不符」 | 台账 `cloud_key` 与云机 `auth_token` 不一致 | 设备行「绑定」重发；或「密钥」里更新 |
+| ERP 运行状态「密钥不符」 | 台账 `cloud_key` 与云机 `state\binding.json` 的 `token` 不一致 | 设备行「绑定」重发；或「密钥」里更新 |
+| 新增云机保存时报 `云机未接受绑定：SocketException: Unexpected end of file from server`，刷新又提示 `TLS 证书校验失败：PKIX path building failed` | `trust-all` 还是旧默认 `false`：探针用系统信任库校云机自签证书（SAN 只有主机名 / `127.0.0.1`）必然失败；绑定控制通道又降级到明文 http 打 TLS 端口，错误被掩盖成 EOF | 换 WebGame `≥ e2bae1c`（`trust-all` 默认真、`public-base` 留空自动探测内网 IPv4）；重启 MC 服务器后到「核心配置」确认 `cloud.probe.trust-all: true`、启动日志「实际对外主机」是内网 IP 而不是 `127.0.0.1` |
+| 绑定回调失败，云机 `state\binding.json` 里 `sync_error = HTTP 426 Upgrade Required`；ERP 台账无记录、`cloud_key` 为空；云机日志刷 `progress push failed ... (426)` | SOYS 网关默认开着 TLS 强制策略（`gateway/policies/tls.yml`），挡掉云机只带 `X-Cloud-Key` 的明文回调 | 按 §2.1 把 `plugins/SOYSHTTPOverMC/gateway/policies/tls.yml` 的 `enabled` 改 `false` 并完整重启 MC 服务器；若之前半绑定过，先在 ERP 点「解约」再点「绑定」 |
+| 绑定成功、设备在线，但设备记录 `tls_cert_sha256` 一直为空 | stream-server 是在绑定之前启动的，启动上报当时 `mc_report_url` 为空被跳过（上报只在进程启动时跑一次） | 绑定后重启一次云机 stream-server（`schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv`）或等 ERP 机器参数保存后的重启，让 `启动上报成功` 出现 |
 | ERP 运行状态「健康异常」 | 8080 通但 `/api/v1/health` 返回 503 | 桌面会话 / 编码器没起来：`quser`、看 `stream-server.log` |
 | ERP 点启动「操作失败」/ 404 | `game = false`，或 `game_instance` 为空（还没下发客户端），或 `clients\` 为空 | `stream-config.toml` 设 `game = true`；按 §4.4 下发客户端 |
 | 提示 `java_missing` | `resources\java\jdk-<主版本>\` 不存在 | §4.5 下发 Java 运行时；或核对运行参数里的 Java 主版本 |
