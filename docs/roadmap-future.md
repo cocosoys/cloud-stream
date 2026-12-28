@@ -15,6 +15,10 @@
 >
 > **2026-11-17 追加**：§8 登记 `main` 分支纯净化。分支收口时把 `web-game` 合进了
 > `main`，基线的定位暂时失效；清理方案、临时冻结策略与回访触发都在那一节。
+>
+> **2026-12-28 追加**：§9 登记 2026-12-27 对被控机 `.130`（VMware SVGA 虚拟机）的视频
+> 管线实测：1080p60 配置下只跑到 23–37 fps，原因排序与优化计划（配置 A / 代码 B /
+> 硬件 C）都在那一节。
 
 ---
 
@@ -588,4 +592,125 @@ VM 还有三个独立坑：**动态内存气球在游戏负载下是反效果**�
 - 不删 `web-game`，不删任何已推送的提交（纯净化只挪引用）
 - 不用 orphan commit 重建一个"无历史"的 `main`：指针 1:1、采集链路这些诊断历史
   恰恰是基线最有价值的部分
+
+---
+
+## 9. 云机视频管线性能（2026-12-27 实测，优化计划）
+
+> 状态：**已定位、待实施**。实测日期 2026-12-27，被控机 `192.168.59.130`
+> （i5-14400 虚拟机：4 逻辑核 = 2 物理核 × 2 超线程，8 GB，VMware SVGA 3D）。
+> 场景：MC 云游戏会话，`1920x1080@60fps / 2500 kbps / codec=vp9 / tune=tuned`。
+>
+> 一句话结论：**这台云机跑不满 1080p60 是「VMware 虚拟显卡 + 默认档位」的错配，
+> 不是功能缺陷**。默认 `fps=60` + `video_codec=vp9` 来自 1718×926 开发机与
+> `codec-choice.md §5` 的口径，在虚拟机上方向是反的 —— §6.7 第 3 条早就写了
+> 「被控机是 4 vCPU 的 VM，必须先复测再动默认值」，§9 就是那份复测。
+
+### 9.1 实测数据
+
+环境事实（后面的数字都受它约束）：
+
+| 项 | 实测 |
+| --- | --- |
+| CPU / 内存 | 4 逻辑核（2 物理核 + HT）/ 8 GB |
+| 显卡 | VMware SVGA 3D |
+| 编码后端 | `encoder probe \| candidate=none; adapters: VMware SVGA 3D [other too-old]` → **Software（无硬编）** |
+| 线上配置 | `width=1920 height=1080 fps=60 bitrate=2500 video_codec=vp9 tune=tuned repeat_every=1` |
+
+**串行 bench**（`crates/bench-capture`，warm-up 后各 10 s；单线程：抓屏 → 转换 → 编码）：
+
+| 组合 | fps（new / total） | capture | convert | encode | 码率 |
+| --- | --- | --- | --- | --- | --- |
+| VP9 @60 | 23.7 / 24.8 | 22.2 ms | 0.9 ms | 17.6 ms | 2072 kbps |
+| VP8 @60 | 28.2 / 28.5 | 25.2 ms | — | 9.1 ms | 2321 kbps |
+| VP9 @30 | 23.0–23.3 | — | — | — | — |
+| VP8 @30 | 25.7–26.2 | — | — | — | — |
+
+冷启动首轮异常：VP9@60 只有 **1.58 fps**（encode 均值 115 ms、capture 40 ms），
+十几秒后自行恢复 —— 冷启动第一个 10 s 的均值不能当稳态。
+
+**抓屏拆分**（`bench-capture --poll`，`timeout=0` 只统计成功调用）：
+
+| 路径 | 每帧耗时 | 备注 |
+| --- | --- | --- |
+| DXGI 桌面复制 → staging 读回 | **16.3–18.1 ms**（min 11.2 / max 32.8） | 每帧 8.29 MB，≈0.5 GB/s |
+| GDI（回落路径） | 39.3 ms（min 26.5） | 更慢，不选 |
+| 静止桌面 | 15.3 ms | |
+
+测试用的合成动画窗自身新帧产出 35–37 Hz —— 流水线是追着这个节奏跑到 36–38 fps 的，
+不证明能到 60。
+
+**双线程流水线**（`bench-capture --pipe`，抓屏线程 + 编码线程，单槽邮箱，与
+`CaptureWorker` + beat 循环同构）：
+
+| 组合 | fps | capture | encode |
+| --- | --- | --- | --- |
+| VP9 @60 | 36.9–37.7 | 25.1–25.5 ms | 16.1 ms |
+| VP8 @60 | 35.0–36.5 | 26.5–26.7 ms | 6.6 ms |
+
+非回归：与 `video-knobs.md §7.1` 的 4 vCPU VMware 基线（VP8 tuned 29.3 fps /
+VP9 tuned 22.0 fps、capture 22–24 ms）方向一致；这次只是把 capture 与 encode 拆开量到了。
+
+### 9.2 原因排序（按影响大小）
+
+1. **DXGI 采集的显存读回是头号瓶颈**：16–18 ms/帧，而 60 fps 的总预算只有 16.7 ms。
+   采集一项就吃光预算，编码器再快也追不上。VMware SVGA 3D 没有独立显存，读回走
+   系统内存拷贝；这是虚拟机的固有成本，不是 scrap 写错。
+2. **默认 VP9 软编在这台机器上比 VP8 慢一倍**：encode 17.6 ms vs 9.1 ms；VP8 串行
+   fps 比 VP9 高 12%，还把线程省下来给同机的 MC 客户端（Java + 软件 OpenGL）。
+   `codec-choice.md §5` 的「VP9 7–8 ms、VP8 21–23 ms」是 1718×926 开发机口径，
+   **在虚拟机上方向相反**。
+3. **`fps=60` 对这台机器是超配**：`settle_beat()`（`pipeline/mod.rs:2369`）每拍
+   1.5 ms 自旋（60 fps 下 ≈ 9% 单核）；`game_enabled=true` 时 `repeat_every` 被强制
+   为 1（`pipeline/mod.rs:805`），静止画面也按完整 60 节奏送帧。
+4. **4 逻辑核 = 2 物理核，超订**：libvpx `g_threads = min(available_parallelism, 4) = 4`
+   （`vendor/scrap/src/common/vpxcodec.rs:122`），编码线程与抓屏线程、客户端渲染抢核。
+5. **硬编不在二进制里**（§6）：这台云机无 GPU 可硬编，属于硬件路线。
+
+### 9.3 优化计划
+
+#### A. 配置层（零代码，先做）
+
+| # | 改动 | 预期收益 | 代价 / 备注 |
+| --- | --- | --- | --- |
+| A1 | 虚拟机默认 `fps = 30` | 自旋省一半；抓屏/编码压力减半；稳态帧率从 23–37 回到稳定 30 | 流畅度 60 → 30；MC 低动态可接受 |
+| A2 | 虚拟机默认 `video_codec = 'vp8'` | encode 17.6 → 9.1 ms；把核让给 MC 客户端 | 同码率画质略降（文字/细线不如 VP9） |
+| A3 | 需要「真 1080p60」时降到 1280×720（或换带 GPU 硬编的云机） | 估算 capture ~7–8 ms + VP8 ~5 ms ≈ 13 ms < 16.7 ms 预算（**未实测**，需 bench-capture 复核） | 分辨率下降；换机器属硬件路线 |
+| A4 | ERP / 模板给「VMware SVGA 虚拟机」一组显式档位（30fps + vp8），实体机档位维持 60fps + vp9 | 新机器开箱即用 | 下发链路要能区分机器类型，或直接改模板默认 |
+
+- [ ] A1
+- [ ] A2
+- [ ] A3（按需）
+- [ ] A4
+
+#### B. 代码层（要改 Rust，逐项 A/B）
+
+- [ ] **B1 缓存 DXGI staging 纹理**：`vendor/scrap/src/dxgi/mod.rs` 的 `ohgodwhat()`（L470）
+      每帧 `CreateTexture2D` 一张 staging（L494）再 Map 读回。可复用同一张 staging + 事件/轮询。
+      同时打一行日志确认 `fastlane`（`desc.DesktopImageInSystemMemory == TRUE`，L175/L284，
+      走 `MapDesktopSurface`，L458）是否为真 —— 为真就优先走 fastlane。
+- [ ] **B2 去掉抓屏线程整帧拷贝**：`crates/stream-server/src/pipeline/capture.rs:558-560`
+      把 `data[..need]` 整帧 `copy_from_slice` 进 `spare` 缓冲（8.29 MB/帧）。评估直接移交
+      所有权（或至少去掉 resize 的整块清零）。
+- [ ] **B3 `g_threads` 4 → 2 的 A/B**：`vendor/scrap/src/common/vpxcodec.rs:122`。
+      2 物理核上 4 线程是超订，对比帧率与抖动后定。
+- [ ] **B4 统一 VP9 `cpu_used` 的注释与实现**：`vpxcodec.rs:226` 的注释写默认 7（那是 VP8 的
+      默认），VP9 分支实际默认 12（L276）。改代码前先对齐，别被注释带偏。
+- [ ] **B5 采集路径选型**：若 DXGI 读回压不下去，评估 Windows.Graphics.Capture（WGC）。
+      GDI 回落 39.3 ms 更慢，不选。
+- [ ] **B6 硬编接入**：按 §6.9 的顺序（P0 H.264 → P0.5 vendor → P1 NVENC）；只在有 GPU 的机器上收益。
+
+#### C. 硬件 / 环境路线
+
+- 现有 VMware 虚拟机的正解是**降档（A1+A2）**；要 1080p60 就换带 NVENC/QSV 硬编或物理 GPU 的宿主（回到 §6.8 的回访触发）。
+- 同一台机器上「MC 客户端（Java + 软件 OpenGL）+ 软编 VP9 + 抓屏」三份 CPU 负载叠加 —— `density-budget.md`「一台 Windows = 一个实例、CPU 是天花板」的又一实证。
+
+### 9.4 回访触发 / 开工顺序
+
+- 先做 **A1 + A2**（改模板 + 线上 `stream-config.toml`，重启 `MCStreamSrv`），再用
+  `bench-capture` 复核稳态帧率，并看 `/api/v1/health` 的 `stream.fps` / `dropped` / `verdict`；
+- 仍达不到 30 fps 或要 60 fps：按 B1 → B2 → B3 顺序，每项单独 A/B 留数据；
+- 出现 GPU 云机（或决定换宿主机）：按 §6.9 走硬编（B6）。
+- 复现材料：`crates/bench-capture`。本轮在测试机上给它的 `main.rs` 临时加过
+  `--poll` / `--gdi` / `--pipe` 三个模式（未入库）；要复现需先把这三个模式合回仓库。
 
