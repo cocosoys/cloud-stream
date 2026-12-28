@@ -77,14 +77,34 @@
 | UDP 40000–40049 | 浏览器 → 云机 | WebRTC 媒体（`app = 'webrtc'` 时；默认 `mode = 'websockets'` 走 8080，不需要） | 安装器自动建规则 |
 | MC 服务器端口 | 云机 → MC 服务器；浏览器 → MC 服务器 | 进服；页面与同端口转播 | 服务器防火墙自行放行 |
 
-### 1.5 需要准备的安装文件
+### 1.5 产物清单：每个产物做什么、装到哪台设备、装到什么位置
 
-| 文件 | 从哪来 | 放到 |
-| --- | --- | --- |
-| `WebGame-1.0-SNAPSHOT.jar`（约 17 MB，已内嵌前端 dist） | WebGame 仓库构建（见附录 A） | MC 服务器 `plugins/` |
-| `SOYSHTTPOverMC-1_12-<版本>.jar`（约 5.9 MB） | WebGame 仓库 `libs/`（版本与 `pom.xml` 的 `soys.version` 一致）或 SOYS 发布 | MC 服务器 `plugins/` |
-| `MCERP-1.0-SNAPSHOT.jar`（约 2.8 MB，**可选**） | WebGame 仓库 `libs/` | MC 服务器 `plugins/`（要 ERP 菜单时） |
-| `cloud-stream-setup.exe`（向导版，主推）/ `cloud-stream.msi` / `stream-setting.exe`（便携单文件，约 9 MB） | cloud-stream 仓库构建产物 `target\output\` | 云机 |
+判位置先记三条规则：**插件类 → MC 服务器 `plugins/` 根下；云机端安装包 / 运行文件 → 云机「安装根」（含 `stream-server.exe` 的那一层）；客户端 zip 与 JDK zip 不是直接拷到设备的 → 先传到 ERP「客户端管理」，由 ERP 下发给云机**。玩家端**不需要安装任何东西**，只用浏览器。
+
+#### 1.5.1 需要手工拷到设备上的产物
+
+| 产物 | 做什么用 | 装到哪台设备 | 安装位置（是否固定） |
+| --- | --- | --- | --- |
+| `WebGame-1.0-SNAPSHOT.jar`（约 18 MB，已内嵌前端 dist） | **WebGame 主插件**：玩家云游戏页 `/web/plugins/WebGame/cloud/` 与 `/cloud/*` 入口、会话编排（prepare / 进度 / 揭幕）、设备健康探针、同端口转播、ERP「网页游戏」后端接口。由 WebGame 仓库构建（见附录 A） | **MC 服务器** | **固定**：`<MC服务器>/plugins/` 根下（`plugins/WebGame-1.0-SNAPSHOT.jar`），不要放进子目录 |
+| `SOYSHTTPOverMC-1_12-<版本>.jar`（约 5.9 MB，本轮 1.5.2） | **硬依赖（depend）**：`/erp/*` 网关、同端口转播、HTTP-over-MC 通道。缺了它 WebGame 拒绝加载。来自 WebGame 仓库 `libs/`（版本与 `pom.xml` 的 `soys.version` 一致）或 SOYS 发布 | **MC 服务器** | **固定**：`<MC服务器>/plugins/` 根下，与 WebGame 同级；文件名保留 `SOYSHTTPOverMC-1_12-<版本>.jar` 不要改 |
+| `MCERP-1.0-SNAPSHOT.jar`（约 2.8 MB，**可选**） | **可选（softdepend）**：MCERP 网页控制台本体 + 左侧「网页游戏」菜单组。不装时云游戏页与会话端点照常工作，只是没有 ERP 菜单。来自 WebGame 仓库 `libs/` | **MC 服务器**（要 ERP 才装） | **固定**：`<MC服务器>/plugins/` 根下 |
+| `cloud-stream-setup.exe`（向导版，**主推**） | **云机端安装包（向导外壳，内含整包）**：自带 `stream-server.exe`、`stream-setting.exe`、`selkies-web\` 前端、`tools\agent\cloud-session-agent.exe`、`ViGEmClient.dll`、`stream-config.toml` 模板；向导走完 = 铺文件 + 建防火墙规则 + 建计划任务 + 启动 + 自检。来自 cloud-stream 仓库 `target\output\` | **云机**（Windows 10/11 x64） | **安装根 = 含 `stream-server.exe` 的那一层**。向导里可选，默认 `C:\Program Files\cloud-stream`。下文 `<安装根>` 都指它（`games\clients`、`resources\java` 等相对路径都挂在它下面），**装完不要挪目录/改名** |
+| `stream-setting.exe`（便携单文件，约 9 MB，自带整包） | **两个用途**：① 不走向导直接安装（窗口里点「安装 / 修复」或 `--install --yes --dir ...`）；② 装完后的**云机本地工具箱**（查状态 / 修复安装 / 改配置 / 诊断 / 卸载 / 入站规则）。来自 cloud-stream 仓库 `target\output\` | **云机** | 便携单文件本身放哪都行（拷过去双击即可）；**装出来的安装根**默认 `%LOCALAPPDATA%\cloud-stream`（`C:\Users\<当前账户>\AppData\Local\cloud-stream`），`--dir` 可指定任意目录（如 `D:\cloud-stream`）。装完安装器还会把它自己复制成 `<安装根>\stream-setting.exe` |
+| `cloud-stream.msi`（批量 / 静默用） | **MSI 外壳**（同一份整包）：`msiexec /qn INSTALLDIR=...` 静默装，适合组策略 / SCCM 批量推送与 msiexec 统一升级卸载。来自 cloud-stream 仓库 `target\output\` | **云机** | 默认安装根 `C:\Program Files\cloud-stream`；`INSTALLDIR=` 指定安装根（如 `INSTALLDIR="D:\Tools\cloud-stream"`，它就是安装根本身，不再追加子目录） |
+| `cloud-stream.zip` / `target\output\cloud-stream\`（整包目录 = 运行根） | **手工部署 / 已有安装换文件用的整包**：目录里的内容就是安装根的文件（`stream-server.exe`、`vcruntime140.dll`、`selkies-web\`、`tools\agent\cloud-session-agent.exe`、`ViGEmClient.dll`、`stream-config.toml`、`manifest.json`、`README.txt`、空 `logs\`）。**不含 `stream-setting.exe`**（控制台 exe 由安装器铺进安装根）。来自 cloud-stream 仓库 `target\output\` | **云机** | 把包内容铺到**已有**安装根（如 `C:\Program Files\cloud-stream`）并覆盖同名文件；铺之前先停 `MCStreamSrv` / `MCStreamAgent` 两个计划任务。zip 解包出来的顶层就是安装根内容（没有外层目录） |
+
+#### 1.5.2 由安装器 / ERP 自动落位的文件（不用手拷，列出来是为了核对路径）
+
+| 产物 / 文件 | 做什么用 | 在哪台设备 | 位置（固定） |
+| --- | --- | --- | --- |
+| `<安装根>\tools\agent\cloud-session-agent.exe` | **会话代理（:8090）**：会话 prepare / status / end；按 ERP 下发的参数选 Java、写 `options.txt` 与 display；接收客户端包与 JDK 下发并校验解包 | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\tools\agent\cloud-session-agent.exe`，由计划任务 `MCStreamAgent` 启动 |
+| `<安装根>\ViGEmClient.dll` | 虚拟手柄驱动 DLL；`stream-server.exe` 启动时 `LoadLibrary`，**必须与 stream-server.exe 同目录**（缺了只是手柄不可用，服务端会降级） | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\ViGEmClient.dll`（与 `stream-server.exe` 同级） |
+| `<安装根>\selkies-web\` | 前端静态根：云机直连页（`https://<云机>:8080/`）的页面与信令脚本 | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\selkies-web\` |
+| `<安装根>\stream-config.toml` | 云机配置（端口、分辨率、编码器、kiosk、`auth_token`、`mc_report_*`…键表见 §3.6） | 云机（安装器放模板，之后由 ERP 机器参数 / 绑定流程写入） | **固定**：`<安装根>\stream-config.toml` |
+| `<安装根>\cert.pem` / `<安装根>\key.pem` | 云机 HTTPS 自签证书，首次启动自动生成（不用手拷） | 云机（自动生成） | `<安装根>\cert.pem`、`<安装根>\key.pem` |
+| ERP 制品「**云游戏客户端**」zip | MC 客户端包（`versions\`、`libraries\`、`assets\`、`mods\` 等）。**不是直接拷进设备的**：在 ERP「客户端管理」上传 / 填直链 →「云游戏设备 → 更多操作 → 下发更新」由云机 agent 拉取解包 | 上传到 **ERP（MC 服务器上）**，由 ERP 下发落到**云机** | 云机解包到 `<安装根>\games\clients\<解包目录>\`（「解包目录」= ERP 里填的目录名，建议 = MC 版本号，如 `1.12.2` / `1.20.1`）；解包后自举生成 `games\instances\<id>.json`。单包 > 200 MB 时改走「公网直链」或 ssh 手工放到同一目录 |
+| ERP 制品「**Java 运行时**」zip（JDK 8 / 17 / 21 / 25…） | JDK 运行时 zip（含 `release` 与 `bin\javaw.exe`，顶层 `jdk-<主版本>\` 或一层包装目录）。同样 **先上传 ERP** →「运行参数 → 检测云机 Java / 下发安装到云机」下发 | 上传到 **ERP（MC 服务器上）**，由 ERP 下发落到**云机** | 云机解包到**固定路径** `<安装根>\resources\java\jdk-<主版本>\`。agent 只认这个目录（不认系统 JDK，也不退用更高版本），缺了就报 `java_missing` |
+| 玩家端 | 无 | **玩家电脑**（不安装任何东西） | 浏览器访问 `http://<MC地址>:<端口>/web/plugins/WebGame/cloud/` 即可 |
 
 ---
 
@@ -165,6 +185,8 @@ Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
 
 ### 3.2 安装（三种方式任选其一）
 
+> 三种外壳（`cloud-stream-setup.exe` / `stream-setting.exe` / `cloud-stream.msi`）装出来的是同一份东西：**安装根**（含 `stream-server.exe` 的目录）。各产物分别装到哪台设备、要放什么位置，见 **§1.5**。
+
 **A. 向导版 `cloud-stream-setup.exe`（第一次装推荐）**
 
 1. 把 `cloud-stream-setup.exe` 拷到云机。
@@ -205,7 +227,7 @@ Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
 5. 建计划任务 **MCStreamAgent**：`<安装根>\tools\agent\cloud-session-agent.exe --config ...`，等 8090 应答（日志 `logs\agent.log`）；
 6. 跑 `stream-server.exe --selfcheck`，把逐项 PASS / WARN / FAIL 并入安装报告。
 
-### 3.4 装好后的目录（`<安装根>`）
+### 3.4 装好后的目录（`<安装根>`，每个文件做什么见 §1.5.2）
 
 ```
 <安装根>\
@@ -470,26 +492,33 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 ```powershell
 cd web
 npm ci
-npm run build:prod          # 产出 web/dist（被打进插件 dist/）
+npm run build:prod          # 产出 web/dist（会被打进插件 dist/）
 cd ..
-mvn -DskipTests package     # 产出 target/WebGame-1.0-SNAPSHOT.jar
+mvn -DskipTests clean package   # 产出 target/WebGame-1.0-SNAPSHOT.jar（约 18 MB）
 ```
 
 - `pom.xml` 的 `soys.version` / `mcerp.version` 指向 `libs/` 下的本地 jar：`SOYSHTTPOverMC-1_12-<版本>.jar`、`MCERP-1.0-SNAPSHOT.jar`。
-- 部署：把 `WebGame-1.0-SNAPSHOT.jar` + `SOYSHTTPOverMC-1_12-<版本>.jar`（+ 可选 `MCERP`）放进服务端 `plugins/`，重启。
+- **`clean` 不能省**：`target\classes\dist` 会残留上一次的前端构建（再加运行时生成的旧文件），不带 `clean` 的 `package` 打出来的 jar 会重复膨胀（实测 35 MB）。换 `soys.version` 后也一样要 `clean package`。
+- 部署：把 `WebGame-1.0-SNAPSHOT.jar` + `SOYSHTTPOverMC-1_12-<版本>.jar`（+ 可选 `MCERP`）放进服务端 `plugins/` 根下，重启（见 §2.1）。
 
 **cloud-stream 安装包**（cloud-stream 仓库，Rust + `selkies-web` 前端）
 
 ```powershell
 pwsh toolchain/build.ps1 -Task build -CargoArgs --release   # 需要 MSVC（VS Build Tools）—— 直接 cargo build 没有 link.exe
-pwsh toolchain/deploy.ps1 -SkipDeploy                       # 汇总产物到 target\output\
-# 产物：target\output\stream-setting.exe（便携，含整包）
-#       target\output\cloud-stream-setup.exe（Inno 向导版，主推）
-#       target\output\cloud-stream.msi
-#       target\output\cloud-stream\（解开后的运行根）+ cloud-stream.zip
+pwsh toolchain/deploy.ps1 -PackageOnly                       # 只构建 + 打包，不连被控机；产物汇总到 target\output\
+# 产物（target\output\）：
+#   stream-setting.exe          便携单文件安装器 + 云机本地工具箱（自带整包）
+#   cloud-stream-setup.exe      Inno 向导版（需要 ISCC；主推）
+#   cloud-stream.msi            WiX MSI（需要 WiX；批量 / 静默）
+#   cloud-stream\               解开后的运行根（= 云机安装根内容）
+#   cloud-stream.zip            上面这个目录的 zip
+# 云机会话代理（进包到 <安装根>\tools\agent\）单独构建：
+pwsh toolchain\build-cloud-session-agent.ps1
 ```
 
-构建机依赖（Rust 1.75、VS Build Tools、vcpkg、LLVM、CMake/Ninja/Python、libopus、Node 22、pwsh7）见 `docs/deploy-new-host.md §2`；更细的部署选项见 `docs/deploy-one-click.md`、`docs/operations-install.md`。
+- 缺 ISCC / WiX 时 `deploy.ps1 -PackageOnly` 只会提示并跳过对应外壳，不影响 `stream-setting.exe` / `cloud-stream\` / `cloud-stream.zip`。
+- 构建机依赖（Rust 1.75、VS Build Tools、vcpkg（`libyuv` + `libvpx[realtime]` 静态库）、LLVM（`LIBCLANG_PATH`）、CMake/Ninja/Python、libopus、Node 22、pwsh7）见 `docs/deploy-new-host.md §2`；更细的部署选项见 `docs/deploy-one-click.md`、`docs/operations-install.md`。
+- 各产物分别拷到哪台设备、什么位置，见 §1.5。
 
 ## 9. 附录 B：速查
 
