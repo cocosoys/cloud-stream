@@ -13,8 +13,8 @@
 //! 异步 HTTP 客户端，会让部署包的依赖面和升级面都变大。这里用阻塞
 //! `TcpStream` 手写 HTTP/1.1，跑在独立线程里 —— 失败就重试，绝不能拖住启动。
 //!
-//! 只支持 `http://`：Minecraft 那侧的 SOYS 网关默认就是明文 HTTP（25574），
-//! `https://` 在这里会直接报"不支持的 scheme"，而不是悄悄降级成明文。
+//! 只主动推送 `http://`：Minecraft 那侧的 SOYS 网关默认是明文 HTTP（25574）；
+//! 地址是 `https://`（网关强制 TLS）时只写 outbox、不尝试推送，不会悄悄降级成明文。
 //!
 //! # P2：不再由本机"推"，改由服务端"拉"
 //!
@@ -316,7 +316,11 @@ pub(crate) fn host_name() -> String {
 /// 代表这台机器，心跳也永远打不通。
 pub(crate) fn local_ipv4(url: &str) -> String {
     let fallback = "127.0.0.1".to_owned();
-    let authority = match url.strip_prefix("http://").and_then(|rest| rest.split('/').next()) {
+    let authority = match url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next())
+    {
         Some(a) if !a.is_empty() => a,
         _ => return fallback,
     };

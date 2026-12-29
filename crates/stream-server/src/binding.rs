@@ -27,8 +27,9 @@
 //!
 //! # 和游戏服的接口
 //!
-//! 云机只认一个"服务器基址"（`http://host:port`，管理员在 ERP 里填的就是它），
-//! 下面三个路径由 WebGame 插件实现：
+//! 云机只认一个"服务器基址"（管理员在 ERP 里填的就是它），
+//! 下面三个路径由 WebGame 插件实现（支持 http:// 与 https://；SOYS 网关强制 TLS
+//! 时由 WebGame 告知 https 地址，本端用 rustls 客户端并对自签证书宽容）：
 //!
 //! - `POST {server}/api/plugins/WebGame/cloud/bind`   —— 同步口令与云机地址
 //! - `POST {server}/api/plugins/WebGame/cloud/unbind` —— 解约通知
@@ -37,14 +38,21 @@
 //! 回调失败不影响绑定成立：状态以云机本地为准，失败只写日志并暴露在
 //! `binding/status` 的 `sync_error` 里，管理员可以重试（再 POST 一次同地址是幂等的）。
 
+use std::convert::TryFrom;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 
 use crate::config::Config;
 
@@ -362,19 +370,22 @@ pub fn adopt_into(cfg: &mut Config) {
     }
 }
 
-/// 规范化管理员填的服务器地址：去空白、去尾斜杠、只接受 `http://`。
+/// 规范化管理员填的服务器地址：去空白、去尾斜杠、接受 `http://` 与 `https://`。
 ///
-/// 只支持明文 HTTP，和上报（`report`）同一条判断：SOYS 网关默认就是 25574 明文，
-/// `https://` 在这里明确报错，而不是悄悄降级 —— 静默降级的后果是口令在明文上
-/// 走一遍，而日志里写着"同步成功"。
+/// 早期只支持明文 HTTP（SOYS 网关默认 25574 明文）；现在网关常开同端口 TLS 并
+/// 以 426 拒绝明文 HTTP，所以 https 地址必须被接受并原样保留 scheme。
 fn normalize(server: &str) -> Result<String, BindError> {
     let trimmed = server.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(BindError::BadServer("server 不能为空".to_owned()));
     }
-    let Some(rest) = trimmed.strip_prefix("http://") else {
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", rest)
+    } else {
         return Err(BindError::BadServer(format!(
-            "只支持 http:// 地址（游戏服的 WebGame 插件默认明文），收到 {trimmed}"
+            "只支持 http:// 或 https:// 地址，收到 {trimmed}"
         )));
     };
     let authority = rest.split('/').next().unwrap_or("");
@@ -385,7 +396,10 @@ fn normalize(server: &str) -> Result<String, BindError> {
     if authority.chars().any(|c| c.is_whitespace()) {
         return Err(BindError::BadServer(format!("地址里有空白：{trimmed}")));
     }
-    Ok(format!("http://{authority}{}", rest[authority.len()..].trim_end_matches('/')))
+    Ok(format!(
+        "{scheme}://{authority}{}",
+        rest[authority.len()..].trim_end_matches('/')
+    ))
 }
 
 /// 云机自己的可连地址（报给游戏服，用来反查/回调）。
@@ -417,10 +431,32 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
             .lock()
             .map_err(|_| BindError::Io("绑定状态锁已损坏".to_owned()))?;
         if guard.state == BindState::Bound {
-            if guard.server.as_deref() == Some(server.as_str()) {
+            // 同一台服务器（主机:端口一致）即使协议从 http 升级到 https 也视为同一关系：
+            // SOYS 网关开启 TLS 后，管理员再点一次「绑定」就能把归属切到 https 并重试同步，
+            // 不必手工删 state/binding.json。绑在别人身上才拒绝。
+            let same_endpoint = match (guard.server.as_deref(), authority_key(&server)) {
+                (Some(old), Some(new)) => authority_key(old).as_deref() == Some(new.as_str()),
+                _ => false,
+            };
+            if guard.server.as_deref() == Some(server.as_str()) || same_endpoint {
+                let mut changed = false;
+                if guard.server.as_deref() != Some(server.as_str()) {
+                    log::info!(
+                        "binding: 同一台服务器协议变更 {} -> {}",
+                        guard.server.as_deref().unwrap_or("-"),
+                        server
+                    );
+                    guard.server = Some(server.clone());
+                    changed = true;
+                }
                 // 幂等：地址一样就是同一段关系。顺手补一次名字（ERP 里可能改名了）。
                 if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
-                    guard.server_name = Some(name.to_owned());
+                    if guard.server_name.as_deref() != Some(name) {
+                        guard.server_name = Some(name.to_owned());
+                        changed = true;
+                    }
+                }
+                if changed {
                     let clone = guard.clone();
                     let _ = persist(&clone);
                 }
@@ -430,17 +466,14 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
                 // 那个旧地址、或压根没写）只能靠"再点一次绑定"被治好。少了这一行，
                 // 存量机器永远不会自动纠正，而它们看起来一切正常。
                 apply_server_defaults(&server, cfg.config_source.clone());
-                // 幂等这一次也要重新拉一遍配置：这是 ERP「保存配置」唯一能用
-                // 的推动方式（保存只写台账，云机不会自己轮询）。少了这一步，
-                // 界面上写着"云机下次拉取生效"，而"下次"只发生在重新绑定或
-                // 换机 —— 也就是永远不来。
+                // 幂等这一次也要重发回调并拉一遍配置：上一次回调可能因 426/断网失败，
+                // 或者 ERP 刚改过配置 —— 云机不会自己轮询，靠这次重试补齐。
                 if let Some(token) = same.token.clone() {
                     let address = self_address(cfg);
                     let target = cfg.config_source.clone();
-                    let server_for_pull = server.clone();
-                    std::thread::spawn(move || {
-                        pull_profile(&server_for_pull, &token, &address, target);
-                    });
+                    let name_out = same.server_name.clone().unwrap_or_default();
+                    let since = same.since.unwrap_or_else(epoch);
+                    notify_server(server.clone(), token, name_out, since, address, target);
                 }
                 return Ok(same);
             }
@@ -475,7 +508,6 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
     );
 
     let address = self_address(cfg);
-    let machine = crate::report::host_name();
     let name_out = binding.server_name.clone().unwrap_or_default();
     let since = binding.since.unwrap_or_else(epoch);
     // 配置文件路径在这里就定下来：回调线程里没有 `Config`，而"下发到哪一份"
@@ -490,6 +522,35 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
     // 变回默认值"，只在绑定的那一瞬间复现）。
     apply_server_defaults(&server, target.clone());
     // 回调与拉配置都在后台：绑定的"成立"以本地状态为准，网络慢不能把端点拖住。
+    notify_server(server, token, name_out, since, address, target);
+
+    Ok(binding)
+}
+
+/// 归一化后的服务器地址取出 `host:port`（小写），用于判断是否是同一台服务器。
+fn authority_key(server: &str) -> Option<String> {
+    let rest = server.split_once("://").map(|(_, r)| r).unwrap_or(server);
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_ascii_lowercase())
+    }
+}
+
+/// 后台把口令同步给游戏服，成功后拉一遍整份配置。
+///
+/// 回调失败（例如 426）时不拉配置：否则后者的错误会把真正的失败原因覆盖掉。
+#[allow(clippy::too_many_arguments)]
+fn notify_server(
+    server: String,
+    token: String,
+    name_out: String,
+    since: u64,
+    address: String,
+    target: Option<PathBuf>,
+) {
+    let machine = crate::report::host_name();
     std::thread::spawn(move || {
         let body = json!({
             "state": "bound",
@@ -502,7 +563,7 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
             "version": env!("CARGO_PKG_VERSION"),
         })
         .to_string();
-        match request_json("POST", &format!("{server}{CLOUD_BASE}/bind"), Some(&token), Some(&body)) {
+        let synced = match request_json("POST", &format!("{server}{CLOUD_BASE}/bind"), Some(&token), Some(&body)) {
             Ok((status, text)) if (200..300).contains(&status) => {
                 // SOYS 网关把业务结果放在 `{code,msg,data}` 里，HTTP 可能仍是 200。
                 // 只看状态码会把 409（地址已被别的机器绑走）记成"同步成功"，
@@ -522,22 +583,28 @@ pub fn bind(cfg: &Config, server: &str, name: Option<&str>) -> Result<Binding, B
                 }
                 log::info!("binding: 口令已同步给 {server}（HTTP {status}）");
                 record_error(None);
+                true
             }
             Ok((status, text)) => {
                 let msg = format!("同步口令被拒：HTTP {status} {}", text.chars().take(200).collect::<String>());
                 log::warn!("binding: {msg}");
                 record_error(Some(msg));
+                false
             }
             Err(err) => {
                 let msg = format!("同步口令失败：{err}");
                 log::warn!("binding: {msg}");
                 record_error(Some(msg));
+                false
             }
+        };
+        // 同步都没成功（例如 426/连接失败）就别再拉配置：否则后者的错误会把
+        // 真正的失败原因覆盖掉，现场只看到"拉取配置被拒"，误导排查方向。
+        if !synced {
+            return;
         }
         pull_profile(&server, &token, &address, target);
     });
-
-    Ok(binding)
 }
 
 /// 解除绑定：清掉本地状态，尽力通知原服务器。
@@ -855,19 +922,88 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+/// 出站连接的最小读写接口：明文 `TcpStream` 与 rustls `StreamOwned` 共用。
+trait IoStream: Read + Write {}
+impl<T: Read + Write> IoStream for T {}
+
+/// 自签证书接受器：SOYS 网关在 MC 端口就地 TLS，证书是首次启动时机器自签的，
+/// 云机没有它的 CA 链。WebGame 反方向调云机时同样是 trust-all，这里保持一致；
+/// 传的是本机生成的访问口令，仍比明文 HTTP 好（且不会被 426 拒绝）。
+#[derive(Debug)]
+struct TrustAnyServerCert;
+
+impl ServerCertVerifier for TrustAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS 客户端协议版本配置失败：{e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TrustAnyServerCert))
+            .with_no_client_auth();
+            Ok(Arc::new(config))
+        })
+        .clone()
+}
+
 /// 手写一次 HTTP/1.1，返回状态码与正文。
 ///
-/// 和 `report` 里的 `post_json` 是同一套理由（不为几十字节引入 TLS/客户端栈），
-/// 区别只有一个：这里需要正文，所以不能读完 512 字节就停。只支持 `http://`。
+/// 支持 `http://` 与 `https://`：SOYS 网关开启同端口 TLS 强制策略时明文会回
+/// 426 Upgrade Required，此时 WebGame 给出的对外地址就是 https。TLS 走 rustls
+/// （stream-server 已有依赖），仅用于绑定回调/拉配置这类低频小请求。
 fn request_json(
     method: &str,
     url: &str,
     key: Option<&str>,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("只支持 http:// 地址，收到 {url}"))?;
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!("只支持 http:// 或 https:// 地址，收到 {url}"));
+    };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -877,17 +1013,25 @@ fn request_json(
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("端口不合法：{p}"))?),
-        None => (authority, 80),
+        None => (authority, if tls { 443 } else { 80 }),
     };
 
-    let mut stream =
+    let tcp =
         TcpStream::connect((host, port)).map_err(|e| format!("连接 {host}:{port} 失败：{e}"))?;
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
+    tcp.set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| format!("设置读超时失败：{e}"))?;
-    stream
-        .set_write_timeout(Some(IO_TIMEOUT))
+    tcp.set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| format!("设置写超时失败：{e}"))?;
+    let mut stream: Box<dyn IoStream> = if tls {
+        let config = tls_client_config()?;
+        let server_name = ServerName::try_from(host.to_owned())
+            .map_err(|e| format!("TLS 主机名不合法（{host}）：{e}"))?;
+        let conn = ClientConnection::new(config, server_name)
+            .map_err(|e| format!("建立 TLS 客户端失败：{e}"))?;
+        Box::new(StreamOwned::new(conn, tcp))
+    } else {
+        Box::new(tcp)
+    };
 
     let body = body.unwrap_or("");
     let mut head = format!(
@@ -928,6 +1072,10 @@ fn request_json(
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+            // 对端直接关连接没发 TLS close_notify 时，数据已收全，按结束处理。
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                break
+            }
             Err(err) => return Err(format!("读取响应失败：{err}")),
         }
     }
@@ -953,10 +1101,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_accepts_plain_http_only() {
+    fn normalize_accepts_http_and_https() {
         assert_eq!(normalize("http://10.0.0.2:25574/").unwrap(), "http://10.0.0.2:25574");
-        assert!(normalize("https://a.example").is_err());
+        assert_eq!(normalize("https://10.0.0.2:25574/").unwrap(), "https://10.0.0.2:25574");
+        assert!(normalize("ftp://a.example").is_err());
         assert!(normalize("  ").is_err());
+    }
+
+    /// 回归：SOYS 网关开启同端口 TLS 后，明文 HTTP 会回 426；`request_json` 必须能用
+    /// https 连上自签证书的服务端并拿到 JSON 正文（http 路径保持可用）。
+    #[test]
+    fn request_json_supports_https_self_signed() {
+        use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        let cert = generated.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap();
+        let server_config = Arc::new(server_config);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(server_config).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let n = tls.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /x HTTP/1.1\r\n"), "unexpected request: {req}");
+            let body = "{\"code\":200,\"msg\":\"ok\"}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(resp.as_bytes()).unwrap();
+            tls.flush().unwrap();
+            tls.conn.send_close_notify();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+        });
+
+        let url = format!("https://127.0.0.1:{port}/x");
+        let (status, body) = request_json("GET", &url, Some("k"), None).unwrap();
+        handle.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"code\":200,\"msg\":\"ok\"}");
     }
 
     /// 写配置的值必须过 `format_value`：文本要带单引号，布尔要裸 `true`。
