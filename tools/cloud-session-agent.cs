@@ -99,6 +99,11 @@ public static class CloudSessionAgent
     static string RjTargetDir = "";
     static long RjStartedAt = 0;
     static long RjFinishedAt = 0;
+    static long RjUpdatedTick = 0;
+    // Java 运行时下发由哪台设备/哪条服务端任务触发；agent 主动回传进度时带回
+    static string RjClientId = "";
+    static string RjTaskId = "";
+    static long LastRjPushTick = 0;
 
     sealed class JavaMissingException : Exception
     {
@@ -516,6 +521,48 @@ public static class CloudSessionAgent
         using (var r = new StreamReader(req.InputStream, Encoding.UTF8)) return r.ReadToEnd();
     }
 
+    static bool IsSha256Hex(string sha)
+    {
+        return !string.IsNullOrEmpty(sha) && Regex.IsMatch(sha, "^[0-9a-f]{64}$");
+    }
+
+    /// <summary>
+    /// 把 HTTP 请求体按固定 Content-Length 流式写入磁盘，边写边回报进度。
+    /// 不在内存里拼整个 zip；写完后核对实际字节数必须等于声明长度。
+    /// </summary>
+    static long ReceiveUploadToFile(HttpListenerRequest req, string path, long total, Action<long, long, long> onProgress)
+    {
+        if (total <= 0) throw new Exception("缺少 Content-Length 或文件为空");
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        long done = 0;
+        long speed = 0;
+        long tick = Environment.TickCount;
+        long lastBytes = 0;
+        using (var input = req.InputStream)
+        using (var output = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = input.Read(buf, 0, buf.Length)) > 0)
+            {
+                output.Write(buf, 0, n);
+                done += n;
+                if (done > total) throw new Exception("上传字节数超过声明长度 " + total);
+                long now = Environment.TickCount;
+                if (now - tick >= 500)
+                {
+                    speed = (done - lastBytes) * 1000L / Math.Max(1, now - tick);
+                    if (onProgress != null) onProgress(done, total, speed);
+                    tick = now;
+                    lastBytes = done;
+                }
+            }
+        }
+        if (onProgress != null) onProgress(done, total, speed);
+        if (done != total) throw new Exception("上传字节数不符：声明 " + total + "，实际收到 " + done);
+        return done;
+    }
+
     static string Field(string json, string name)
     {
         // 同时接受 "..." 字符串与裸数字/布尔：显示参数在 JSON 里是数字，
@@ -676,9 +723,11 @@ public static class CloudSessionAgent
             if (path == "/session/status") { Respond(ctx, 200, HealthJson()); return; }
             if (path == "/client/verify") { ClientVerify(ctx); return; }
             if (path == "/client/redeploy") { ClientRedeploy(ctx); return; }
+            if (path == "/client/upload") { ClientUpload(ctx); return; }
             if (path == "/client/redeploy-status") { ClientRedeployStatus(ctx); return; }
             if (path == "/runtime/java") { RuntimeJavaInfo(ctx); return; }
             if (path == "/runtime/redeploy") { RuntimeJavaRedeploy(ctx); return; }
+            if (path == "/runtime/upload") { RuntimeJavaUpload(ctx); return; }
             if (path == "/runtime/redeploy-status") { RuntimeJavaRedeployStatus(ctx); return; }
             if (path == "/session/reconfigure") { SessionReconfigure(ctx); return; }
             Respond(ctx, 404, "{\"ok\":false,\"error\":\"not found\"}");
@@ -865,7 +914,7 @@ public static class CloudSessionAgent
             UpError = "";
         }
         SetProgress("queued", 0, 0, "");
-        Say("redeploy queued: " + url + " -> " + version);
+        Say("redeploy queued: " + UrlForLog(url) + " -> " + version);
         Thread worker = new Thread(delegate() { RunRedeploy(url, sha, version); });
         worker.IsBackground = true;
         worker.Start();
@@ -935,6 +984,111 @@ public static class CloudSessionAgent
         }
     }
 
+    // 服务端主动推送：POST /client/upload?version=...&targetDir=...&sha256=...&clientId=... + 二进制 zip 请求体
+    // 请求体边收边写 .part；收齐并校验 SHA-256 后返回 202，解包/换目录在后台线程跑。
+    static void ClientUpload(HttpListenerContext ctx)
+    {
+        string version = (ctx.Request.QueryString["version"] ?? "").Trim();
+        string targetDir = (ctx.Request.QueryString["targetDir"] ?? "").Trim();
+        string sha = (ctx.Request.QueryString["sha256"] ?? "").Trim().ToLowerInvariant();
+        string clientId = (ctx.Request.QueryString["clientId"] ?? "").Trim();
+        if (version.Length == 0) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"version required\"}"); return; }
+        if (!IsSha256Hex(sha)) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"sha256 must be 64 hex chars\"}"); return; }
+        if (targetDir.Length > 0 && !Regex.IsMatch(targetDir, "^[A-Za-z0-9._-]{1,64}$"))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"invalid targetDir\"}"); return; }
+        long total = ctx.Request.ContentLength64;
+        if (total <= 0) { Respond(ctx, 411, "{\"ok\":false,\"error\":\"Content-Length required\"}"); return; }
+
+        lock (Gate)
+        {
+            if (CurrentSession.Length > 0)
+            { Respond(ctx, 409, "{\"ok\":false,\"error\":\"busy\",\"session\":\"" + CurrentSession + "\"}"); return; }
+            if (UpRunning)
+            { Respond(ctx, 409, "{\"ok\":false,\"error\":\"already updating\",\"state\":\"" + UpState + "\"}"); return; }
+            UpRunning = true;
+        }
+        if (clientId.Length > 0) ProgressClientId = clientId;
+        if (targetDir.Length > 0) ClientDirName = targetDir;
+        if (version.Length > 0) Version = version;
+        lock (UpdateLock)
+        {
+            UpVersion = version;
+            UpStartedAt = NowSec();
+            UpFinishedAt = 0;
+            UpBytes = 0;
+            UpTotal = total;
+            UpPercent = 0;
+            UpSpeed = 0;
+            UpEta = 0;
+            UpError = "";
+        }
+        SetProgress("uploading", 0, total, "");
+
+        string part = Path.Combine(RuntimeDir, "client-upload.zip.part");
+        string zipPath = Path.Combine(RuntimeDir, "client-upload.zip");
+        try
+        {
+            Directory.CreateDirectory(RuntimeDir);
+            Say("client upload started: version=" + version + " bytes=" + total);
+            ReceiveUploadToFile(ctx.Request, part, total, delegate(long done, long len, long speed)
+            {
+                lock (UpdateLock)
+                {
+                    UpBytes = done;
+                    UpTotal = len;
+                    UpPercent = len > 0 ? (int)Math.Min(100, done * 100 / len) : 0;
+                    UpSpeed = speed;
+                    UpUpdatedTick = Environment.TickCount;
+                }
+            });
+
+            SetProgress("verifying", total, total, "");
+            string got = Sha256File(part);
+            if (got != sha) throw new Exception("sha256 mismatch: expected " + sha + ", got " + got);
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+            File.Move(part, zipPath);
+            SetProgress("queued", total, total, "");
+            Say("client upload received: version=" + version + " bytes=" + total + " sha256=" + got);
+            Thread worker = new Thread(delegate() { RunClientInstallFromZip(zipPath, sha, version); });
+            worker.IsBackground = true;
+            worker.Start();
+            Respond(ctx, 202, "{\"ok\":true,\"accepted\":true,\"state\":\"queued\",\"bytes\":" + total
+                + ",\"sha256\":\"" + Escape(got) + "\",\"version\":\"" + Escape(version) + "\"}");
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(part)) File.Delete(part); } catch (Exception) { }
+            lock (UpdateLock) { UpFinishedAt = NowSec(); }
+            SetProgress("failed", UpBytes, UpTotal, ex.Message);
+            UpRunning = false;
+            Say("client upload failed: " + ex.Message);
+            Respond(ctx, 400, "{\"ok\":false,\"state\":\"failed\",\"error\":\"" + Escape(ex.Message) + "\"}");
+        }
+    }
+
+    static void RunClientInstallFromZip(string zipPath, string sha, string version)
+    {
+        try
+        {
+            int files = InstallClientZip(zipPath, sha, version);
+            lock (UpdateLock) { UpFinishedAt = NowSec(); }
+            DeriveFromClientDirs();
+            WriteInstanceBaseline();
+            SetProgress("done", UpBytes, UpTotal, "");
+            Say("upload install done: version=" + version + " files=" + files);
+        }
+        catch (Exception ex)
+        {
+            lock (UpdateLock) { UpFinishedAt = NowSec(); }
+            SetProgress("failed", UpBytes, UpTotal, ex.Message);
+            Say("upload install failed: " + ex.Message);
+        }
+        finally
+        {
+            UpRunning = false;
+        }
+    }
+
     // 真正的更新动作：调用方必须已确认无会话在跑（UpRunning 由 RunRedeploy 持有）
     static int Redeploy(string url, string sha, string version)
     {
@@ -942,10 +1096,8 @@ public static class CloudSessionAgent
         string zipPath = Path.Combine(RuntimeDir, "client-download.zip");
         // 先下到 .part：中断/重启后可从已下载的长度续传，不从头再来
         string part = zipPath + ".part";
-        string stage = Path.Combine(RuntimeDir, "client-stage");
-        string backup = ClientDir + ".bak";
 
-        Say("redeploy: downloading " + url);
+        Say("redeploy: downloading " + UrlForLog(url));
         DownloadWithRetry(url, part, 3);
         if (File.Exists(zipPath)) File.Delete(zipPath);
         File.Move(part, zipPath);
@@ -954,6 +1106,14 @@ public static class CloudSessionAgent
         string got = Sha256File(zipPath);
         if (!string.IsNullOrEmpty(sha) && got != sha.ToLowerInvariant())
             throw new Exception("sha256 mismatch: expected " + sha + ", got " + got);
+        return InstallClientZip(zipPath, got, version);
+    }
+
+    static int InstallClientZip(string zipPath, string sha, string version)
+    {
+        string stage = Path.Combine(RuntimeDir, "client-stage");
+        string backup = ClientDir + ".bak";
+        string got = sha ?? "";
 
         SetProgress("extracting", 0, 0, "");
         if (Directory.Exists(stage)) DeleteTree(stage);
@@ -971,6 +1131,7 @@ public static class CloudSessionAgent
 
         int files = Directory.GetFiles(src, "*", SearchOption.AllDirectories).Length;
 
+        SetProgress("swapping", 0, 0, "");
         Directory.CreateDirectory(Path.GetDirectoryName(ClientDir));
         if (Directory.Exists(ClientDir))
         {
@@ -1005,6 +1166,22 @@ public static class CloudSessionAgent
         if (url == null) return false;
         string u = url.Trim().ToLowerInvariant();
         return u.StartsWith("http://") || u.StartsWith("https://");
+    }
+
+    /** 日志里脱敏 URL 查询串：临时下载 token / 外链签名参数不落日志。 */
+    static string UrlForLog(string url)
+    {
+        if (String.IsNullOrEmpty(url)) return "";
+        try
+        {
+            Uri u = new Uri(url);
+            string left = u.GetLeftPart(UriPartial.Path);
+            return String.IsNullOrEmpty(u.Query) ? left : left + "?<redacted>";
+        }
+        catch
+        {
+            return "<invalid-url>";
+        }
     }
 
     static long NowSec()
@@ -1382,6 +1559,8 @@ public static class CloudSessionAgent
         string url = FieldText(body, "url").Trim();
         string sha = FieldText(body, "sha256").Trim().ToLowerInvariant();
         bool force = BoolOr(body, "force", false);
+        string clientId = Field(body, "clientId").Trim();
+        string taskId = Field(body, "taskId").Trim();
         if (major < 5 || major > 100)
         { Respond(ctx, 400, "{\"ok\":false,\"error\":\"javaMajor 不合法：\"" + major + "}"); return; }
         if (!IsHttpUrl(url))
@@ -1416,12 +1595,109 @@ public static class CloudSessionAgent
             RjSpeed = 0;
             RjStartedAt = NowSec();
             RjFinishedAt = 0;
+            RjClientId = clientId;
+            RjTaskId = taskId;
+            RjUpdatedTick = Environment.TickCount;
+            LastRjPushTick = 0;
         }
-        Say("java runtime redeploy queued: java " + major + " <- " + url + " -> " + targetDir);
+        Say("java runtime redeploy queued: java " + major + " <- " + UrlForLog(url) + " -> " + targetDir);
         Thread worker = new Thread(delegate() { RunRuntimeRedeploy(major, url, sha); });
         worker.IsBackground = true;
         worker.Start();
         Respond(ctx, 202, "{\"ok\":true,\"accepted\":true,\"state\":\"queued\",\"javaMajor\":" + major + "}");
+    }
+
+    // 服务端主动推送：POST /runtime/upload?javaMajor=8&sha256=...&force=1 + 二进制 zip 请求体
+    // 先流式写入 .part 并校验 SHA-256；通过后返回 202，解压/安装由后台线程完成。
+    static void RuntimeJavaUpload(HttpListenerContext ctx)
+    {
+        int major = IntOr(ctx.Request.QueryString["javaMajor"], 0);
+        string sha = (ctx.Request.QueryString["sha256"] ?? "").Trim().ToLowerInvariant();
+        bool force = ctx.Request.QueryString["force"] == "1"
+            || string.Equals(ctx.Request.QueryString["force"], "true", StringComparison.OrdinalIgnoreCase);
+        string clientId = (ctx.Request.QueryString["clientId"] ?? "").Trim();
+        string taskId = (ctx.Request.QueryString["taskId"] ?? "").Trim();
+        if (major < 5 || major > 100)
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"javaMajor 不合法：" + major + "\"}"); return; }
+        if (!IsSha256Hex(sha))
+        { Respond(ctx, 400, "{\"ok\":false,\"error\":\"sha256 必须是 64 位十六进制\"}"); return; }
+        long total = ctx.Request.ContentLength64;
+        if (total <= 0)
+        { Respond(ctx, 411, "{\"ok\":false,\"error\":\"Content-Length required\"}"); return; }
+
+        string targetDir = Path.Combine(JavaResourceDir, "jdk-" + major);
+        if (!force && Directory.Exists(targetDir) && ReadReleaseMajor(targetDir) == major
+            && JavaExeInHome(targetDir).Length > 0)
+        {
+            Respond(ctx, 200, "{\"ok\":true,\"alreadyInstalled\":true,\"state\":\"done\",\"javaMajor\":" + major
+                + ",\"path\":\"" + Escape(JavaExeInHome(targetDir)) + "\"}");
+            return;
+        }
+
+        lock (RjLock)
+        {
+            if (RjRunning)
+            {
+                Respond(ctx, 409, "{\"ok\":false,\"error\":\"已有 Java 运行时正在下发中（Java " + RjMajor + "），请等待完成后重试\",\"state\":\"" + RjState + "\"}");
+                return;
+            }
+            RjRunning = true;
+            RjMajor = major;
+            RjTargetDir = targetDir;
+            RjState = "uploading";
+            RjError = "";
+            RjBytes = 0;
+            RjTotal = total;
+            RjPercent = 0;
+            RjSpeed = 0;
+            RjStartedAt = NowSec();
+            RjFinishedAt = 0;
+            RjClientId = clientId;
+            RjTaskId = taskId;
+            RjUpdatedTick = Environment.TickCount;
+            LastRjPushTick = 0;
+        }
+
+        string part = Path.Combine(RuntimeDir, "java-" + major + ".zip.part");
+        string zipPath = Path.Combine(RuntimeDir, "java-" + major + ".zip");
+        try
+        {
+            Directory.CreateDirectory(RuntimeDir);
+            Say("java runtime upload started: java " + major + " bytes=" + total + " -> " + targetDir);
+            ReceiveUploadToFile(ctx.Request, part, total, delegate(long done, long len, long speed)
+            {
+                lock (RjLock)
+                {
+                    RjBytes = done;
+                    RjTotal = len;
+                    RjPercent = len > 0 ? (int)Math.Min(100, done * 100 / len) : 0;
+                    RjSpeed = speed;
+                    RjUpdatedTick = Environment.TickCount;
+                }
+            });
+            SetRjProgress("verifying", total, total, "");
+            string got = Sha256File(part);
+            if (got != sha) throw new Exception("sha256 校验失败：期望 " + sha + "，实际 " + got);
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+            File.Move(part, zipPath);
+            SetRjProgress("queued", total, total, "");
+            Say("java runtime upload received: java " + major + " bytes=" + total + " sha256=" + got);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(part)) File.Delete(part); } catch (Exception) { }
+            SetRjProgress("failed", RjBytes, total, ex.Message);
+            lock (RjLock) { RjFinishedAt = NowSec(); RjRunning = false; }
+            Say("java runtime upload failed: java " + major + " " + ex.Message);
+            Respond(ctx, 400, "{\"ok\":false,\"state\":\"failed\",\"error\":\"" + Escape(ex.Message) + "\"}");
+            return;
+        }
+
+        Thread worker = new Thread(delegate() { RunRuntimeInstallUploaded(major, zipPath); });
+        worker.IsBackground = true;
+        worker.Start();
+        Respond(ctx, 202, "{\"ok\":true,\"accepted\":true,\"state\":\"queued\",\"javaMajor\":" + major
+            + ",\"bytes\":" + total + ",\"sha256\":\"" + Escape(sha) + "\"}");
     }
 
     static void SetRjProgress(string state, long bytes, long total, string error)
@@ -1430,6 +1706,7 @@ public static class CloudSessionAgent
         {
             RjState = state;
             RjError = error == null ? "" : error;
+            RjUpdatedTick = Environment.TickCount;
             if (total > 0)
             {
                 RjBytes = bytes;
@@ -1444,9 +1721,6 @@ public static class CloudSessionAgent
     {
         string zipPart = Path.Combine(RuntimeDir, "java-" + major + ".zip.part");
         string zipPath = Path.Combine(RuntimeDir, "java-" + major + ".zip");
-        string stageRoot = Path.Combine(RuntimeDir, "java-stage-" + major);
-        string targetDir = Path.Combine(JavaResourceDir, "jdk-" + major);
-        string backupDir = "";
         try
         {
             Directory.CreateDirectory(RuntimeDir);
@@ -1461,87 +1735,115 @@ public static class CloudSessionAgent
             }
             if (File.Exists(zipPath)) File.Delete(zipPath);
             File.Move(zipPart, zipPath);
-
-            SetRjProgress("extracting", 0, 0, "");
-            if (Directory.Exists(stageRoot)) DeleteTree(stageRoot);
-            Directory.CreateDirectory(stageRoot);
-            ExtractZipSafe(zipPath, stageRoot);
-
-            string bestHome = "";
-            int bestDepth = int.MaxValue;
-            var foundMajors = new List<int>();
-            foreach (string dir in Directory.GetDirectories(stageRoot, "*", SearchOption.AllDirectories))
-            {
-                string exe = JavaExeInHome(dir);
-                if (exe.Length == 0) continue;
-                int m = ReadReleaseMajor(dir);
-                if (m <= 0) m = ProbeJavaMajor(exe);
-                if (!foundMajors.Contains(m)) foundMajors.Add(m);
-                if (m != major) continue;
-                int depth = dir.Length - stageRoot.Length;
-                string name = Path.GetFileName(dir.TrimEnd('\\'));
-                if (string.Equals(name, "jdk-" + major, StringComparison.OrdinalIgnoreCase)) depth -= 100000;
-                if (bestHome.Length == 0 || depth < bestDepth) { bestHome = dir; bestDepth = depth; }
-            }
-            // 压缩包直接平铺（stageRoot 本身就是 JDK 根）
-            if (JavaExeInHome(stageRoot).Length > 0)
-            {
-                int m = ReadReleaseMajor(stageRoot);
-                if (m <= 0) m = ProbeJavaMajor(JavaExeInHome(stageRoot));
-                if (!foundMajors.Contains(m)) foundMajors.Add(m);
-                if (m == major) bestHome = stageRoot;
-            }
-            if (bestHome.Length == 0)
-            {
-                throw new Exception("JDK 包内未找到与预期主版本一致的 JDK：期望 Java " + major
-                    + "，包内探测到 [" + string.Join(", ", ToStringArray(foundMajors)) + "]，请核对 Java 主版本号或更换正确的 zip 包");
-            }
-
-            SetRjProgress("installing", 0, 0, "");
-            Directory.CreateDirectory(JavaResourceDir);
-            // 先把旧目标移开，成功后再清理，避免解压一半把可用 JDK 顶掉。
-            if (Directory.Exists(targetDir))
-            {
-                backupDir = targetDir + ".bak-" + DateTime.Now.ToString("yyyyMMddHHmmss");
-                Directory.Move(targetDir, backupDir);
-            }
-            try
-            {
-                MoveOrCopyDirectory(bestHome, targetDir);
-                if (ReadReleaseMajor(targetDir) != major || JavaExeInHome(targetDir).Length == 0)
-                    throw new Exception("安装落盘后校验失败：" + targetDir);
-            }
-            catch (Exception ex)
-            {
-                if (Directory.Exists(targetDir)) { try { DeleteTree(targetDir); } catch (Exception) { } }
-                if (backupDir.Length > 0 && Directory.Exists(backupDir))
-                {
-                    try { Directory.Move(backupDir, targetDir); backupDir = ""; } catch (Exception) { }
-                }
-                throw ex;
-            }
-
-            try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch (Exception) { }
-            try { if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
-            if (backupDir.Length > 0 && Directory.Exists(backupDir))
-            {
-                try { DeleteTree(backupDir); } catch (Exception) { }
-            }
-            SetRjProgress("done", RjBytes, RjTotal > 0 ? RjTotal : RjBytes, "");
-            lock (RjLock) { RjPercent = 100; RjFinishedAt = NowSec(); }
-            Say("java runtime installed: Java " + major + " (" + ReadReleaseRawVersion(targetDir) + ") -> " + targetDir);
+            InstallRuntimeZipCore(major, zipPath);
+            lock (RjLock) { RjFinishedAt = NowSec(); }
         }
         catch (Exception ex)
         {
             SetRjProgress("failed", RjBytes, RjTotal, ex.Message);
             lock (RjLock) { RjFinishedAt = NowSec(); }
-            try { if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
+            try { string stageRoot = Path.Combine(RuntimeDir, "java-stage-" + major); if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
             Say("java runtime install failed: java " + major + " " + ex.Message);
         }
         finally
         {
             RjRunning = false;
         }
+    }
+
+    static void RunRuntimeInstallUploaded(int major, string zipPath)
+    {
+        try
+        {
+            InstallRuntimeZipCore(major, zipPath);
+            lock (RjLock) { RjFinishedAt = NowSec(); }
+        }
+        catch (Exception ex)
+        {
+            SetRjProgress("failed", RjBytes, RjTotal, ex.Message);
+            lock (RjLock) { RjFinishedAt = NowSec(); }
+            try { string stageRoot = Path.Combine(RuntimeDir, "java-stage-" + major); if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
+            Say("java runtime install failed: java " + major + " " + ex.Message);
+        }
+        finally
+        {
+            RjRunning = false;
+        }
+    }
+
+    static void InstallRuntimeZipCore(int major, string zipPath)
+    {
+        string stageRoot = Path.Combine(RuntimeDir, "java-stage-" + major);
+        string targetDir = Path.Combine(JavaResourceDir, "jdk-" + major);
+        string backupDir = "";
+        SetRjProgress("extracting", 0, 0, "");
+        if (Directory.Exists(stageRoot)) DeleteTree(stageRoot);
+        Directory.CreateDirectory(stageRoot);
+        ExtractZipSafe(zipPath, stageRoot);
+
+        string bestHome = "";
+        int bestDepth = int.MaxValue;
+        var foundMajors = new List<int>();
+        foreach (string dir in Directory.GetDirectories(stageRoot, "*", SearchOption.AllDirectories))
+        {
+            string exe = JavaExeInHome(dir);
+            if (exe.Length == 0) continue;
+            int m = ReadReleaseMajor(dir);
+            if (m <= 0) m = ProbeJavaMajor(exe);
+            if (!foundMajors.Contains(m)) foundMajors.Add(m);
+            if (m != major) continue;
+            int depth = dir.Length - stageRoot.Length;
+            string name = Path.GetFileName(dir.TrimEnd('\\'));
+            if (string.Equals(name, "jdk-" + major, StringComparison.OrdinalIgnoreCase)) depth -= 100000;
+            if (bestHome.Length == 0 || depth < bestDepth) { bestHome = dir; bestDepth = depth; }
+        }
+        // 压缩包直接平铺（stageRoot 本身就是 JDK 根）
+        if (JavaExeInHome(stageRoot).Length > 0)
+        {
+            int m = ReadReleaseMajor(stageRoot);
+            if (m <= 0) m = ProbeJavaMajor(JavaExeInHome(stageRoot));
+            if (!foundMajors.Contains(m)) foundMajors.Add(m);
+            if (m == major) bestHome = stageRoot;
+        }
+        if (bestHome.Length == 0)
+        {
+            throw new Exception("JDK 包内未找到与预期主版本一致的 JDK：期望 Java " + major
+                + "，包内探测到 [" + string.Join(", ", ToStringArray(foundMajors)) + "]，请核对 Java 主版本号或更换正确的 zip 包");
+        }
+
+        SetRjProgress("installing", 0, 0, "");
+        Directory.CreateDirectory(JavaResourceDir);
+        // 先把旧目标移开，成功后再清理，避免解压一半把可用 JDK 顶掉。
+        if (Directory.Exists(targetDir))
+        {
+            backupDir = targetDir + ".bak-" + DateTime.Now.ToString("yyyyMMddHHmmss");
+            Directory.Move(targetDir, backupDir);
+        }
+        try
+        {
+            MoveOrCopyDirectory(bestHome, targetDir);
+            if (ReadReleaseMajor(targetDir) != major || JavaExeInHome(targetDir).Length == 0)
+                throw new Exception("安装落盘后校验失败：" + targetDir);
+        }
+        catch (Exception ex)
+        {
+            if (Directory.Exists(targetDir)) { try { DeleteTree(targetDir); } catch (Exception) { } }
+            if (backupDir.Length > 0 && Directory.Exists(backupDir))
+            {
+                try { Directory.Move(backupDir, targetDir); backupDir = ""; } catch (Exception) { }
+            }
+            throw ex;
+        }
+
+        try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch (Exception) { }
+        try { if (Directory.Exists(stageRoot)) DeleteTree(stageRoot); } catch (Exception) { }
+        if (backupDir.Length > 0 && Directory.Exists(backupDir))
+        {
+            try { DeleteTree(backupDir); } catch (Exception) { }
+        }
+        SetRjProgress("done", RjBytes, RjTotal > 0 ? RjTotal : RjBytes, "");
+        lock (RjLock) { RjPercent = 100; }
+        Say("java runtime installed: Java " + major + " (" + ReadReleaseRawVersion(targetDir) + ") -> " + targetDir);
     }
 
     static void DownloadRuntimeFile(string url, string part)
@@ -1611,12 +1913,12 @@ public static class CloudSessionAgent
                     if (now - tick >= 500)
                     {
                         long speed = (done - lastBytes) * 1000L / Math.Max(1, now - tick);
-                        lock (RjLock) { RjSpeed = speed; RjBytes = done; RjTotal = total; RjPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 0; }
+                        lock (RjLock) { RjSpeed = speed; RjBytes = done; RjTotal = total; RjUpdatedTick = Environment.TickCount; RjPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 0; }
                         tick = now;
                         lastBytes = done;
                     }
                 }
-                lock (RjLock) { RjBytes = done; RjTotal = total; RjPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 100; }
+                lock (RjLock) { RjBytes = done; RjTotal = total; RjUpdatedTick = Environment.TickCount; RjPercent = total > 0 ? (int)Math.Min(100, done * 100 / total) : 100; }
             }
         }
     }
@@ -1764,6 +2066,48 @@ public static class CloudSessionAgent
         }
     }
 
+    /** 把 Java 运行时下发/安装进度主动推给 WebGame（方案 B 拉取与安装阶段都靠它更新服务端任务）。 */
+    static void PushRuntimeProgress()
+    {
+        string clientId = RjClientId;
+        if (string.IsNullOrEmpty(clientId)) return;
+        string json;
+        lock (RjLock)
+        {
+            json = "{\"clientId\":\"" + Escape(clientId) + "\""
+                + ",\"taskId\":\"" + Escape(RjTaskId) + "\""
+                + ",\"state\":\"" + Escape(RjState) + "\""
+                + ",\"javaMajor\":" + RjMajor
+                + ",\"bytes\":" + RjBytes + ",\"total\":" + RjTotal
+                + ",\"percent\":" + RjPercent + ",\"speedBps\":" + RjSpeed
+                + ",\"error\":\"" + Escape(RjError) + "\"}";
+        }
+        try
+        {
+            WebClient wc = new WebClient();
+            wc.Headers["Content-Type"] = "application/json";
+            wc.Headers["X-Cloud-Key"] = CloudKey;
+            wc.Encoding = Encoding.UTF8;
+            string resp = wc.UploadString(McUrl() + "/api/plugins/WebGame/cloud/runtime-progress", "POST", json);
+            string iv = Field(resp, "progressIntervalSec");
+            if (iv.Length > 0)
+            {
+                int v;
+                if (int.TryParse(iv, out v) && v >= 1 && v <= 300) ProgressIntervalSec = v;
+            }
+            string idle = Field(resp, "idleReportIntervalSec");
+            if (idle.Length > 0)
+            {
+                int v2;
+                if (int.TryParse(idle, out v2) && v2 >= 5 && v2 <= 3600) IdleIntervalSec = v2;
+            }
+        }
+        catch (Exception ex)
+        {
+            Say("runtime progress push failed: " + ex.Message);
+        }
+    }
+
     /** 独立线程：更新期间按服务器下发的间隔推，空闲时低频推（顺便刷新配置）。 */
     static void ProgressLoop()
     {
@@ -1778,9 +2122,26 @@ public static class CloudSessionAgent
                     || (st != "idle" && st != "done" && st != "failed")
                     || ((st == "done" || st == "failed") && (now - UpUpdatedTick) < 30000);
                 int interval = active ? Math.Max(1, ProgressIntervalSec) : Math.Max(5, IdleIntervalSec);
-                if (LastPushTick != 0 && (now - LastPushTick) < interval * 1000) continue;
-                LastPushTick = now;
-                PushProgress();
+                if (LastPushTick == 0 || (now - LastPushTick) >= interval * 1000)
+                {
+                    LastPushTick = now;
+                    PushProgress();
+                }
+
+                // Java 运行时下发进度独立调度，不被客户端包的 idle 间隔拖慢
+                string rjSt = RjState;
+                bool rjActive = RjRunning
+                    || (rjSt != "idle" && rjSt != "done" && rjSt != "failed")
+                    || ((rjSt == "done" || rjSt == "failed") && (now - RjUpdatedTick) < 30000);
+                if (rjActive && RjClientId.Length > 0)
+                {
+                    int rjInterval = RjRunning ? Math.Max(1, ProgressIntervalSec) : Math.Max(5, IdleIntervalSec);
+                    if (LastRjPushTick == 0 || (now - LastRjPushTick) >= rjInterval * 1000)
+                    {
+                        LastRjPushTick = now;
+                        PushRuntimeProgress();
+                    }
+                }
             }
             catch (Exception) { }
         }
@@ -2148,13 +2509,8 @@ public static class CloudSessionAgent
             if (!dry && (versionMismatch || shaMismatch))
             {
                 // 不在 prepare 里同步下 200MB：prepare 只有两分钟窗口，慢链路必然超时。
-                // 交给 /client/redeploy 的后台线程，这里只回"需要更新"。
-                if (pkgUrl.Length == 0)
-                {
-                    Respond(ctx, 500, "{\"ok\":false,\"error\":\"client version mismatch (want " + Escape(wantVersion)
-                        + ", have " + Escape(localVersion) + ") and no package url\"}");
-                    return;
-                }
+                // 交给 /client/redeploy（外部直链拉取）或 /client/upload（WebGame 主动推送）的后台线程，
+                // 这里只回"需要更新"；不再要求 pkgUrl 非空。
                 Respond(ctx, 409, "{\"ok\":false,\"error\":\"client outdated\",\"needRedeploy\":true"
                     + ",\"expected\":\"" + Escape(wantVersion) + "\",\"have\":\"" + Escape(localVersion) + "\"}");
                 return;
