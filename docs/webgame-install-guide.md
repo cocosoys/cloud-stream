@@ -33,7 +33,7 @@
 
 1. 玩家打开 `/web/plugins/WebGame/cloud/`（或门牌 `/cloud/<别名>` / 池 `/cloud/pool/<池名>` / 唯一入口 `/cloud/auto/`），选一台设备点进入。
 2. WebGame 校验设备「在线 + 健康 + 空闲 + 口令一致」，向云机 agent 发 `POST http://<云机>:8090/session/prepare`，**带上 ERP 里的运行参数与显示参数**（Java 主版本、堆、JVM/游戏参数、窗口形态等）。
-3. agent 按参数从 `<安装根>\resources\java\jdk-<主版本>\` 选 Java（缺失就拒绝并报 `java_missing`），写 `options.txt` 与实例 display，启动 `games\clients\<版本目录>\` 里的 MC 客户端。
+3. agent 按参数从 `<安装根>\resources\game\minecraft\java\jdk-<主版本>\` 选 Java（缺失就拒绝并报 `java_missing`），写 `options.txt` 与实例 display，启动 `resources\game\minecraft\clients\<版本目录>\` 里的 MC 客户端。
 4. 客户端自动进服；`stream-server.exe` 抓屏编码；浏览器在「同端口转播」的页面里看直播流。
 5. WebGame 以「**来源 IP = 该云机 IP 的进服事件**」为揭开画面的依据（不靠时间猜），遮罩揭开即进入游戏。
 
@@ -88,22 +88,22 @@
 | `WebGame-1.0-SNAPSHOT.jar`（约 18 MB，已内嵌前端 dist） | **WebGame 主插件**：玩家云游戏页 `/web/plugins/WebGame/cloud/` 与 `/cloud/*` 入口、会话编排（prepare / 进度 / 揭幕）、设备健康探针、同端口转播、ERP「网页游戏」后端接口。由 WebGame 仓库构建（见附录 A） | **MC 服务器** | **固定**：`<MC服务器>/plugins/` 根下（`plugins/WebGame-1.0-SNAPSHOT.jar`），不要放进子目录 |
 | `SOYSHTTPOverMC-1_12-<版本>.jar`（约 5.9 MB，本轮 1.5.2） | **硬依赖（depend）**：`/erp/*` 网关、同端口转播、HTTP-over-MC 通道。缺了它 WebGame 拒绝加载。来自 WebGame 仓库 `libs/`（版本与 `pom.xml` 的 `soys.version` 一致）或 SOYS 发布 | **MC 服务器** | **固定**：`<MC服务器>/plugins/` 根下，与 WebGame 同级；文件名保留 `SOYSHTTPOverMC-1_12-<版本>.jar` 不要改 |
 | `MCERP-1.0-SNAPSHOT.jar`（约 2.8 MB，**可选**） | **可选（softdepend）**：MCERP 网页控制台本体 + 左侧「网页游戏」菜单组。不装时云游戏页与会话端点照常工作，只是没有 ERP 菜单。来自 WebGame 仓库 `libs/` | **MC 服务器**（要 ERP 才装） | **固定**：`<MC服务器>/plugins/` 根下 |
-| `cloud-stream-setup.exe`（向导版，**主推**） | **云机端安装包（向导外壳，内含整包）**：自带 `stream-server.exe`、`stream-setting.exe`、`selkies-web\` 前端、`tools\agent\cloud-session-agent.exe`、`ViGEmClient.dll`、`stream-config.toml` 模板；向导走完 = 铺文件 + 建防火墙规则 + 建计划任务 + 启动 + 自检。来自 cloud-stream 仓库 `target\output\` | **云机**（Windows 10/11 x64） | **安装根 = 含 `stream-server.exe` 的那一层**。向导里可选，默认 `C:\Program Files\cloud-stream`。下文 `<安装根>` 都指它（`games\clients`、`resources\java` 等相对路径都挂在它下面），**装完不要挪目录/改名** |
+| `cloud-stream-setup.exe`（向导版，**主推**） | **云机端安装包（向导外壳，内含整包）**：自带 `stream-server.exe`、`stream-setting.exe`、`resources\web\selkies-web\` 前端、根目录 `cloud-session-agent.exe`、`ViGEmClient.dll`、`resources\config\stream-config.toml` 模板；向导走完 = 铺文件 + 建防火墙规则 + 建计划任务 + 启动 + 自检。来自 cloud-stream 仓库 `target\output\` | **云机**（Windows 10/11 x64） | **安装根 = 含 `stream-server.exe` 的那一层**。向导里可选，默认 `C:\Program Files\cloud-stream`。下文 `<安装根>` 都指它（`resources\game\minecraft\clients`、`resources\game\minecraft\java` 等相对路径都挂在它下面），**装完不要挪目录/改名** |
 | `stream-setting.exe`（便携单文件，约 9 MB，自带整包） | **两个用途**：① 不走向导直接安装（窗口里点「安装 / 修复」或 `--install --yes --dir ...`）；② 装完后的**云机本地工具箱**（查状态 / 修复安装 / 改配置 / 诊断 / 卸载 / 入站规则）。来自 cloud-stream 仓库 `target\output\` | **云机** | 便携单文件本身放哪都行（拷过去双击即可）；**装出来的安装根**默认 `%LOCALAPPDATA%\cloud-stream`（`C:\Users\<当前账户>\AppData\Local\cloud-stream`），`--dir` 可指定任意目录（如 `D:\cloud-stream`）。装完安装器还会把它自己复制成 `<安装根>\stream-setting.exe` |
 | `cloud-stream.msi`（批量 / 静默用） | **MSI 外壳**（同一份整包）：`msiexec /qn INSTALLDIR=...` 静默装，适合组策略 / SCCM 批量推送与 msiexec 统一升级卸载。来自 cloud-stream 仓库 `target\output\` | **云机** | 默认安装根 `C:\Program Files\cloud-stream`；`INSTALLDIR=` 指定安装根（如 `INSTALLDIR="D:\Tools\cloud-stream"`，它就是安装根本身，不再追加子目录） |
-| `cloud-stream.zip` / `target\output\cloud-stream\`（整包目录 = 运行根） | **手工部署 / 已有安装换文件用的整包**：目录里的内容就是安装根的文件（`stream-server.exe`、`vcruntime140.dll`、`selkies-web\`、`tools\agent\cloud-session-agent.exe`、`ViGEmClient.dll`、`stream-config.toml`、`manifest.json`、`README.txt`、空 `logs\`）。**不含 `stream-setting.exe`**（控制台 exe 由安装器铺进安装根）。来自 cloud-stream 仓库 `target\output\` | **云机** | 把包内容铺到**已有**安装根（如 `C:\Program Files\cloud-stream`）并覆盖同名文件；铺之前先停 `MCStreamSrv` / `MCStreamAgent` 两个计划任务。zip 解包出来的顶层就是安装根内容（没有外层目录） |
+| `cloud-stream.zip` / `target\output\cloud-stream\`（整包目录 = 运行根） | **手工部署 / 已有安装换文件用的整包**：目录里的内容就是安装根的文件（根目录 `stream-server.exe`、`vcruntime140.dll`、`cloud-session-agent.exe`、`ViGEmClient.dll`、`README.txt`，其余资源都在 `resources\config|web|game|state|logs|diagnostics\` 与 `resources\manifest.json` 下）。**不含 `stream-setting.exe`**（控制台 exe 由安装器铺进安装根）。来自 cloud-stream 仓库 `target\output\` | **云机** | 把包内容铺到**已有**安装根（如 `C:\Program Files\cloud-stream`）并覆盖同名文件；铺之前先停 `MCStreamSrv` / `MCStreamAgent` 两个计划任务。zip 解包出来的顶层就是安装根内容（没有外层目录） |
 
 #### 1.5.2 由安装器 / ERP 自动落位的文件（不用手拷，列出来是为了核对路径）
 
 | 产物 / 文件 | 做什么用 | 在哪台设备 | 位置（固定） |
 | --- | --- | --- | --- |
-| `<安装根>\tools\agent\cloud-session-agent.exe` | **会话代理（:8090）**：会话 prepare / status / end；按 ERP 下发的参数选 Java、写 `options.txt` 与 display；接收客户端包与 JDK 下发并校验解包 | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\tools\agent\cloud-session-agent.exe`，由计划任务 `MCStreamAgent` 启动 |
+| `<安装根>\cloud-session-agent.exe` | **会话代理（:8090）**：会话 prepare / status / end；按 ERP 下发的参数选 Java、写 `options.txt` 与 display；接收客户端包与 JDK 下发并校验解包 | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\cloud-session-agent.exe`，由计划任务 `MCStreamAgent` 启动 |
 | `<安装根>\ViGEmClient.dll` | 虚拟手柄驱动 DLL；`stream-server.exe` 启动时 `LoadLibrary`，**必须与 stream-server.exe 同目录**（缺了只是手柄不可用，服务端会降级） | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\ViGEmClient.dll`（与 `stream-server.exe` 同级） |
-| `<安装根>\selkies-web\` | 前端静态根：云机直连页（`https://<云机>:8080/`）的页面与信令脚本 | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\selkies-web\` |
-| `<安装根>\stream-config.toml` | 云机配置（端口、分辨率、编码器、kiosk、`auth_token`、`mc_report_*`…键表见 §3.6） | 云机（安装器放模板，之后由 ERP 机器参数 / 绑定流程写入） | **固定**：`<安装根>\stream-config.toml` |
-| `<安装根>\cert.pem` / `<安装根>\key.pem` | 云机 HTTPS 自签证书，首次启动自动生成（不用手拷） | 云机（自动生成） | `<安装根>\cert.pem`、`<安装根>\key.pem` |
-| ERP 制品「**云游戏客户端**」zip | MC 客户端包（`versions\`、`libraries\`、`assets\`、`mods\` 等）。**不是直接拷进设备的**：在 ERP「客户端管理」上传 / 填直链 →「云游戏设备 → 更多操作 → 下发更新」由云机 agent 拉取解包 | 上传到 **ERP（MC 服务器上）**，由 ERP 下发落到**云机** | 云机解包到 `<安装根>\games\clients\<解包目录>\`（「解包目录」= ERP 里填的目录名，建议 = MC 版本号，如 `1.12.2` / `1.20.1`）；解包后自举生成 `games\instances\<id>.json`。单包 > 200 MB 时改走「公网直链」或 ssh 手工放到同一目录 |
-| ERP 制品「**Java 运行时**」zip（JDK 8 / 17 / 21 / 25…） | JDK 运行时 zip（含 `release` 与 `bin\javaw.exe`，顶层 `jdk-<主版本>\` 或一层包装目录）。同样 **先上传 ERP** →「运行参数 → 检测云机 Java / 下发安装到云机」下发 | 上传到 **ERP（MC 服务器上）**，由 ERP 下发落到**云机** | 云机解包到**固定路径** `<安装根>\resources\java\jdk-<主版本>\`。agent 只认这个目录（不认系统 JDK，也不退用更高版本），缺了就报 `java_missing` |
+| `<安装根>\resources\web\selkies-web\` | 前端静态根：云机直连页（`https://<云机>:8080/`）的页面与信令脚本 | 云机（安装器自动放，包内自带） | **固定**：`<安装根>\resources\web\selkies-web\` |
+| `<安装根>\resources\config\stream-config.toml` | 云机配置（端口、分辨率、编码器、kiosk、`auth_token`、`mc_report_*`…键表见 §3.6） | 云机（安装器放模板，之后由 ERP 机器参数 / 绑定流程写入） | **固定**：`<安装根>\resources\config\stream-config.toml` |
+| `<安装根>\resources\config\cert.pem` / `<安装根>\resources\config\key.pem` | 云机 HTTPS 自签证书，首次启动自动生成（不用手拷） | 云机（自动生成） | `<安装根>\resources\config\cert.pem`、`<安装根>\resources\config\key.pem` |
+| ERP 制品「**云游戏客户端**」zip | MC 客户端包（`versions\`、`libraries\`、`assets\`、`mods\` 等）。**不是直接拷进设备的**：在 ERP「客户端管理」上传 / 填直链 →「云游戏设备 → 更多操作 → 下发更新」由云机 agent 拉取解包 | 上传到 **ERP（MC 服务器上）**，由 ERP 下发落到**云机** | 云机解包到 `<安装根>\resources\game\minecraft\clients\<解包目录>\`（「解包目录」= ERP 里填的目录名，建议 = MC 版本号，如 `1.12.2` / `1.20.1`）；解包后自举生成 `resources\game\minecraft\instances\<id>.json`。单包 > 200 MB 时改走「公网直链」或 ssh 手工放到同一目录 |
+| ERP 制品「**Java 运行时**」zip（JDK 8 / 17 / 21 / 25…） | JDK 运行时 zip（含 `release` 与 `bin\javaw.exe`，顶层 `jdk-<主版本>\` 或一层包装目录）。同样 **先上传 ERP** →「运行参数 → 检测云机 Java / 下发安装到云机」下发 | 上传到 **ERP（MC 服务器上）**，由 ERP 下发落到**云机** | 云机解包到**固定路径** `<安装根>\resources\game\minecraft\java\jdk-<主版本>\`。agent 只认这个目录（不认系统 JDK，也不退用更高版本），缺了就报 `java_missing` |
 | 玩家端 | 无 | **玩家电脑**（不安装任何东西） | 浏览器访问 `http://<MC地址>:<端口>/web/plugins/WebGame/cloud/` 即可 |
 
 ---
@@ -229,7 +229,7 @@ Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
 2. 放行入站：TCP 8080、ICMP、UDP 40000–40049 及 `stream-server.exe` 程序规则；agent 的 8090 防火墙规则 + `http://+:8090/` URL ACL；
 3. 建计划任务 **MCStreamSrv**：`<安装根>\stream-server.exe --run`（交互式令牌；登录时启动 + 每 1 分钟看门狗）；
 4. 立刻启动一次，最多等 60 秒，把 `[ok]` / `[fail]` 写进窗口日志面板和 `%ProgramData%\cloud-stream\last-install.txt`；
-5. 建计划任务 **MCStreamAgent**：`<安装根>\tools\agent\cloud-session-agent.exe --config ...`，等 8090 应答（日志 `logs\agent.log`）；
+5. 建计划任务 **MCStreamAgent**：`<安装根>\cloud-session-agent.exe --config ...`，等 8090 应答（日志 `resources\logs\agent.log`）；
 6. 跑 `stream-server.exe --selfcheck`，把逐项 PASS / WARN / FAIL 并入安装报告。
 
 ### 3.4 装好后的目录（`<安装根>`，每个文件做什么见 §1.5.2）
@@ -238,15 +238,19 @@ Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
 <安装根>\
   stream-server.exe            抓屏 / 编码 / 信令 / HTTP / 文件传输（一个进程）
   stream-setting.exe           工具箱：状态 / 安装修复 / 改配置 / 诊断 / 卸载
-  stream-config.toml           配置（见 §3.6）
-  cert.pem  key.pem            TLS 自签证书
-  selkies-web\                 前端静态根
-  tools\agent\cloud-session-agent.exe   会话代理（:8090）
-  games\clients\<版本目录>\     MC 客户端（ERP 下发解包到这里）
-  games\instances\<id>.json    实例描述（下发客户端后自举生成）
-  resources\java\jdk-<主版本>\  JDK（ERP 下发解包到这里）
-  logs\stream-server.log / watchdog.log / agent.log
-  state\binding.json           绑定状态
+  cloud-session-agent.exe      会话代理（:8090）
+  ViGEmClient.dll / vcruntime140.dll
+  resources\
+    config\stream-config.toml  配置（见 §3.6）
+    config\cert.pem  key.pem   TLS 自签证书
+    web\selkies-web\           前端静态根
+    game\minecraft\clients\     MC 客户端（ERP 下发解包到这里）
+    game\minecraft\instances\   实例描述（下发客户端后自举生成）
+    game\minecraft\java\jdk-<主版本>\  JDK（ERP 下发解包到这里）
+    state\binding.json         绑定状态
+    logs\stream-server.log / watchdog.log / agent.log
+    diagnostics\cloud-stream-facts.txt
+    manifest.json
 ```
 
 其它位置：`%ProgramData%\cloud-stream\last-install.txt`（安装报告）、`%ProgramData%\cloud-stream\uninstall-backup\`（卸载时保存的机器身份：配置 / 证书 / 默认录音设备原值）。
@@ -257,13 +261,13 @@ Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
 cd <安装根>
 .\stream-server.exe --selfcheck      # 逐项 PASS / WARN / FAIL；有 FAIL 退出码 1，否则 0
 curl.exe -sk -o NUL -w "%{http_code}`n" https://127.0.0.1:8080/api/status     # 期望 200
-Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening on 8080 after N probe(s)
+Get-Content .\resources\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening on 8080 after N probe(s)
 (Get-Process stream-server).SessionId        # 必须是 1（交互桌面会话），不能是 0
 ```
 
 - 全新装完、**还没在 ERP 里绑定/下发客户端**之前，`--selfcheck` 出现几条 FAIL（如 `game_instance 为空`、`clients\ 下还没有客户端`）是**预期**的——继续第 4 节，完成后再跑一次应为 `0 FAIL`。
 - 浏览器打开 `https://<云机IP>:8080/`：自签证书会提示「不安全」，点「高级 → 继续前往」；能看到桌面即推流正常。
-- 绑定之后可再验 agent：`curl.exe -H "X-Cloud-Key: <共享密钥>" http://<云机IP>:8090/session/status`。`<共享密钥>` 取自云机 `state\binding.json` 的 `token` 字段（同一串也回写在 ERP 设备记录的 `cloud_key`）。绑定成功后即刻生效，**不写回** `stream-config.toml`。
+- 绑定之后可再验 agent：`curl.exe -H "X-Cloud-Key: <共享密钥>" http://<云机IP>:8090/session/status`。`<共享密钥>` 取自云机 `resources\state\binding.json` 的 `token` 字段（同一串也回写在 ERP 设备记录的 `cloud_key`）。绑定成功后即刻生效，**不写回** `stream-config.toml`。
 
 ### 3.6 `stream-config.toml` 常用键
 
@@ -307,7 +311,7 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 - 卸载：控制面板「应用和功能」→ cloud-stream → 卸载（向导版）；或 `<安装根>\stream-setting.exe --uninstall`。
 - 只读预演：`stream-setting.exe --uninstall --plan`。
 - 卸载会：停任务 → 杀进程 → 还默认录音设备 → 删防火墙规则 → 把机器身份存到 `%ProgramData%\cloud-stream\uninstall-backup\` → 删目录。
-- 「清空云机环境（重测/重装前）」= 卸载 + 确认 `<安装根>` 已删除 + 重启一次。注意卸载**会连 `games\clients\` 与 `resources\java\` 一起删掉**（它们在安装根里），重装后要重新下发客户端与 JDK。
+- 「清空云机环境（重测/重装前）」= 卸载 + 确认 `<安装根>` 已删除 + 重启一次。注意卸载**会连 `resources\game\minecraft\clients\` 与 `resources\game\minecraft\java\` 一起删掉**（它们在安装根里），重装后要重新下发客户端与 JDK。
 - 升级：把新版 `cloud-stream-setup.exe` / `stream-setting.exe` 覆盖装到原目录即可（配置与任务保留）。
 
 ---
@@ -334,7 +338,7 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 
 - 客户端 zip 根下应是客户端目录内容（`versions\`、`libraries\`、`assets\`、`mods\` 等）。agent 认不出没有 `mods\` 也没有 `versions\` 的包，会拒绝解包。
 - ERP 列表里设备行的「MC 版本」取客户端制品的「版本」，没填时回退成「解包目录」。**把「版本」和「解包目录」都填成真实的 MC 版本号**（如 `1.12.2` / `1.20.1` / `26.4`），§4.6 的 Java 主版本自动推荐才准。
-- **大包**：单包 > **200 MB** 时 ERP 会警告「超过网关联路安全水位（实测 726 MB 会被网关整包读进内存后 502 / OOM）」。此时改走：**公网直链**，或 ssh 手工把解压后的客户端目录放到云机 `<安装根>\games\clients\<解包目录>\`。
+- **大包**：单包 > **200 MB** 时 ERP 会警告「超过网关联路安全水位（实测 726 MB 会被网关整包读进内存后 502 / OOM）」。此时改走：**公网直链**，或 ssh 手工把解压后的客户端目录放到云机 `<安装根>\resources\game\minecraft\clients\<解包目录>\`。
 
 ### 4.2 上传「Java 运行时」制品
 
@@ -346,11 +350,11 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 | 运行时来源 | 「上传 zip 包」或「公网/内网直链」（如 Temurin 的下载地址） |
 | Java 主版本 | 8 / 17 / 21 / 25 等（上传 zip 时服务端会核验 zip 内 `release` 的 `JAVA_VERSION` 与主版本一致） |
 | JDK zip 包 / 直链 | zip 内须含 JDK 目录（顶层 `jdk-<主版本>\` 或一层包装目录），里面有 `release` 与 `bin\javaw.exe` |
-| 云机安装位置 | 固定提示：`<安装根>\resources\java\jdk-<主版本>`（只读展示） |
+| 云机安装位置 | 固定提示：`<安装根>\resources\game\minecraft\java\jdk-<主版本>`（只读展示） |
 | 名称 / 版本 / sha256（可选）/ 备注 | 如「Temurin JDK 21」；sha256 建议填官方发行页给出的值 |
 
 推荐按 MC 版本准备：1.12.2 及以前 → 8；1.17 → 17；1.18–1.20.4 → 17；1.20.5+ → 21；26.x → 25。
-（ERP 的「Java 主版本 = 0」会按客户端版本自动推荐；云机只认 `resources\java\jdk-<主版本>`，不认系统 JDK，也禁止退用更高版本。）
+（ERP 的「Java 主版本 = 0」会按客户端版本自动推荐；云机只认 `resources\game\minecraft\java\jdk-<主版本>`，不认系统 JDK，也禁止退用更高版本。）
 
 ### 4.3 新增「云游戏设备」并完成绑定
 
@@ -370,11 +374,11 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 
 1. 设备写入 `plugins/WebGame/data/cloud-clients.yml`，列表出现该行；
 2. 前端**自动发起绑定**：WebGame 调云机 `https://<云机>:8080/api/v1/control/binding/request`（http/https 互通）→ 云机生成 32 位共享密钥并回调 MC 服务器 `POST /api/plugins/WebGame/cloud/bind`（**云机只会用 `http://` 明文回调**，回调地址取 `tunnel.public-base`，留空时自动探测本机内网 IPv4；SOYS 的 TLS 强制策略必须已按 §2.1 关掉，否则这一步会被 `426 Upgrade Required` 挡掉）；
-3. 台账 `plugins/WebGame/data/cloud-bindings.yml` 记录绑定；`cloud_key` 回写进设备记录；云机侧写入 `state\binding.json` 并把 `mc_report_url` 改写进 `stream-config.toml`（共享密钥 `auth_token` **不写回文件**，运行时按 `state\binding.json` 的口令即刻生效）；
+3. 台账 `plugins/WebGame/data/cloud-bindings.yml` 记录绑定；`cloud_key` 回写进设备记录；云机侧写入 `resources\state\binding.json` 并把 `mc_report_url` 改写进 `stream-config.toml`（共享密钥 `auth_token` **不写回文件**，运行时按 `resources\state\binding.json` 的口令即刻生效）；
 4. 「云机归属」列变成「**已绑定** + 机器名」；「运行状态」列一轮探针（约 90 s）后变「在线」；
 5. （建议）重启一次云机 stream-server 完成启动上报（`schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv`，见 §3.6）：上报成功后设备记录补上 `tls_cert_sha256` / `tls_cert_subject`，探针自动改为按证书指纹 pin。刚重启的一瞬间偶尔会有一轮「不可达：connect timed out」，下一轮自动恢复在线，不用处理。
 
-如果「云机归属」仍是「未绑定」：点该行的「绑定」重发；或点「密钥」查看 / 更新共享密钥；「解约」用于把机器让给别人（会通知云机清空归属；**解约后再绑出新口令，要在云机重启一次 agent 才会认新口令**，见 §7）。绑定报错先看 §7 对应行：页面提示 `Unexpected end of file from server` / `PKIX path building failed`，多半是插件不含 trust-all 默认 true 的改动（需 ≥ e2bae1c）；云机 `state\binding.json` 的 `sync_error` 是 `HTTP 426 Upgrade Required`，则是 SOYS 网关 TLS 强制策略还没关（§2.1）。
+如果「云机归属」仍是「未绑定」：点该行的「绑定」重发；或点「密钥」查看 / 更新共享密钥；「解约」用于把机器让给别人（会通知云机清空归属；**解约后再绑出新口令，要在云机重启一次 agent 才会认新口令**，见 §7）。绑定报错先看 §7 对应行：页面提示 `Unexpected end of file from server` / `PKIX path building failed`，多半是插件不含 trust-all 默认 true 的改动（需 ≥ e2bae1c）；云机 `resources\state\binding.json` 的 `sync_error` 是 `HTTP 426 Upgrade Required`，则是 SOYS 网关 TLS 强制策略还没关（§2.1）。
 「运行状态」列取值：在线 / 离线 / 健康异常（8080 通但 health 503）/ 密钥不符（401）/ 未探测。
 
 ### 4.4 下发客户端包到云机
@@ -384,15 +388,15 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 - 云机 agent 在后台下载 / 校验 / 解包 / 换目录，**进度列每 5 秒刷新**（下载有百分比；校验解包段无百分比）；
 - 下发期间机器不能起新会话，正在占用时会被拒绝；
 - 下发成功后设备记录的「期望客户端包」会改写成这次选的包（它是玩家进入时的**版本闸门**：云机实际版本与期望不一致会提示更新）；
-- 下发完成后：云机 `games\clients\<解包目录>\` 出现，并自举生成 `games\instances\<id>.json`（实例描述）。
+- 下发完成后：云机 `resources\game\minecraft\clients\<解包目录>\` 出现，并自举生成 `resources\game\minecraft\instances\<id>.json`（实例描述）。
 
 ### 4.5 下发 Java 运行时到云机
 
-「云游戏设备」行 →「**更多操作 → 运行参数**」→ 顶部卡片「**云机 Java 运行时（只认 `resources\java\jdk-<主版本>`）**」：
+「云游戏设备」行 →「**更多操作 → 运行参数**」→ 顶部卡片「**云机 Java 运行时（只认 `resources\game\minecraft\java\jdk-<主版本>`）**」：
 
 1. 点「**检测云机 Java**」→ 看到资源目录、已安装的 `Java N` 标签、当前生效主版本；
-2. 若显示「当前生效 Java x 未安装在 resources\java 下，启动会被拒绝（java_missing）」→ 下方选择 Java 运行时制品（可勾「强制重装」）→ 点「**下发安装到云机**」；
-3. 看进度条到 `done`，目录显示 `...\resources\java\jdk-<主版本>`。
+2. 若显示「当前生效 Java x 未安装在 resources\game\minecraft\java 下，启动会被拒绝（java_missing）」→ 下方选择 Java 运行时制品（可勾「强制重装」）→ 点「**下发安装到云机**」；
+3. 看进度条到 `done`，目录显示 `...\resources\game\minecraft\java\jdk-<主版本>`。
 
 ### 4.6 运行参数 / 显示参数 / 机器参数
 
@@ -451,11 +455,11 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 
 - [ ] `stream-server.exe --selfcheck` → `0 FAIL`
 - [ ] `curl.exe -sk -o NUL -w "%{http_code}" https://127.0.0.1:8080/api/status` → `200`
-- [ ] `logs\watchdog.log` 末尾有 `PREFLIGHT listening on 8080 after N probe(s)`
+- [ ] `resources\logs\watchdog.log` 末尾有 `PREFLIGHT listening on 8080 after N probe(s)`
 - [ ] `(Get-Process stream-server).SessionId` 为 1（交互桌面）
 - [ ] 浏览器 `https://<云机IP>:8080/` 能出桌面
 - [ ] `https://<云机IP>:8080/api/v1/health` 返回 `ok: true`（绑定后带 `X-Cloud-Key` / `Authorization: Bearer`）
-- [ ] `curl.exe -H "X-Cloud-Key: <state\binding.json 里的 token>" http://<云机IP>:8090/session/status` 有应答
+- [ ] `curl.exe -H "X-Cloud-Key: <resources\state\binding.json 里的 token>" http://<云机IP>:8090/session/status` 有应答
 
 **ERP**
 
@@ -479,24 +483,24 @@ Get-Content .\logs\watchdog.log -Tail 6      # 期望看到 PREFLIGHT listening 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 双击安装包一闪而退 | 缺 `vcruntime140.dll`，或文件被 SmartScreen 拦 | 装 VC++ 运行库；`Unblock-File` 后重试 |
-| 安装 `[fail]` / `PREFLIGHT NOT listening` | 8080 被占 / 任务没起来 | 看 `logs\stream-server.log`、`logs\watchdog.log`；`stream-server.exe --diagnose` 看九节原始事实 |
+| 安装 `[fail]` / `PREFLIGHT NOT listening` | 8080 被占 / 任务没起来 | 看 `resources\logs\stream-server.log`、`resources\logs\watchdog.log`；`stream-server.exe --diagnose` 看九节原始事实 |
 | 别的机器 `curl -k https://<云机IP>:8080` 超时 | 入站规则没建上 | 管理员运行 `<安装根>\stream-setting.exe --inbound` |
 | 浏览器进 8080 提示隐私错误 | 自签证书 | 点「高级 → 继续前往」；换机器 IP 后重签证书 |
 | ERP 运行状态「离线」 | 网络不通 / 未装 / 未被探测 | 看该行「原因」列；先确认云机 8080 可达；点「刷新」 |
-| ERP 运行状态「密钥不符」 | 台账 `cloud_key` 与云机 `state\binding.json` 的 `token` 不一致 | 设备行「绑定」重发；或「密钥」里更新 |
+| ERP 运行状态「密钥不符」 | 台账 `cloud_key` 与云机 `resources\state\binding.json` 的 `token` 不一致 | 设备行「绑定」重发；或「密钥」里更新 |
 | 新增云机保存时报 `云机未接受绑定：SocketException: Unexpected end of file from server`，刷新又提示 `TLS 证书校验失败：PKIX path building failed` | `trust-all` 还是旧默认 `false`：探针用系统信任库校云机自签证书（SAN 只有主机名 / `127.0.0.1`）必然失败；绑定控制通道又降级到明文 http 打 TLS 端口，错误被掩盖成 EOF | 换 WebGame `≥ e2bae1c`（`trust-all` 默认真、`public-base` 留空自动探测内网 IPv4）；重启 MC 服务器后到「核心配置」确认 `cloud.probe.trust-all: true`、启动日志「实际对外主机」是内网 IP 而不是 `127.0.0.1` |
-| 绑定回调失败，云机 `state\binding.json` 里 `sync_error = HTTP 426 Upgrade Required`；ERP 台账无记录、`cloud_key` 为空；云机日志刷 `progress push failed ... (426)` | SOYS 网关默认开着 TLS 强制策略（`gateway/policies/tls.yml`），挡掉云机只带 `X-Cloud-Key` 的明文回调 | 按 §2.1 把 `plugins/SOYSHTTPOverMC/gateway/policies/tls.yml` 的 `enabled` 改 `false` 并完整重启 MC 服务器；若之前半绑定过，先在 ERP 点「解约」再点「绑定」 |
+| 绑定回调失败，云机 `resources\state\binding.json` 里 `sync_error = HTTP 426 Upgrade Required`；ERP 台账无记录、`cloud_key` 为空；云机日志刷 `progress push failed ... (426)` | SOYS 网关默认开着 TLS 强制策略（`gateway/policies/tls.yml`），挡掉云机只带 `X-Cloud-Key` 的明文回调 | 按 §2.1 把 `plugins/SOYSHTTPOverMC/gateway/policies/tls.yml` 的 `enabled` 改 `false` 并完整重启 MC 服务器；若之前半绑定过，先在 ERP 点「解约」再点「绑定」 |
 | 绑定成功、设备在线，但设备记录 `tls_cert_sha256` 一直为空 | stream-server 是在绑定之前启动的，启动上报当时 `mc_report_url` 为空被跳过（上报只在进程启动时跑一次） | 绑定后重启一次云机 stream-server（`schtasks /End /TN MCStreamSrv ; schtasks /Run /TN MCStreamSrv`）或等 ERP 机器参数保存后的重启，让 `启动上报成功` 出现 |
-| 「解约」后重新绑定，ERP 下发更新 / 启动会话报 `401 unauthorized`（或运行状态「密钥不符」） | `cloud-session-agent` 只在启动时读一次 `state\binding.json` 的口令；重新绑定会换新口令，旧进程还拿着上一把 | 云机上重启 agent：`Stop-Process -Name cloud-session-agent -Force`（计划任务 `MCStreamAgent` 每分钟会自动拉起，等 ≤1 分钟；想立刻起就再 `schtasks /Run /TN MCStreamAgent`）。全新安装首次绑定不受影响：未绑定前 agent 拿不到口令会自己退出，计划任务每分钟重试，绑定后下一次触发（≤1 分钟）自动带着新口令起来 |
+| 「解约」后重新绑定，ERP 下发更新 / 启动会话报 `401 unauthorized`（或运行状态「密钥不符」） | `cloud-session-agent` 只在启动时读一次 `resources\state\binding.json` 的口令；重新绑定会换新口令，旧进程还拿着上一把 | 云机上重启 agent：`Stop-Process -Name cloud-session-agent -Force`（计划任务 `MCStreamAgent` 每分钟会自动拉起，等 ≤1 分钟；想立刻起就再 `schtasks /Run /TN MCStreamAgent`）。全新安装首次绑定不受影响：未绑定前 agent 拿不到口令会自己退出，计划任务每分钟重试，绑定后下一次触发（≤1 分钟）自动带着新口令起来 |
 | ERP 运行状态「健康异常」 | 8080 通但 `/api/v1/health` 返回 503 | 桌面会话 / 编码器没起来：`quser`、看 `stream-server.log` |
 | ERP 点启动「操作失败」/ 404 | `game = false`，或 `game_instance` 为空（还没下发客户端），或 `clients\` 为空 | `stream-config.toml` 设 `game = true`；按 §4.4 下发客户端 |
-| 提示 `java_missing` | `resources\java\jdk-<主版本>\` 不存在 | §4.5 下发 Java 运行时；或核对运行参数里的 Java 主版本 |
+| 提示 `java_missing` | `resources\game\minecraft\java\jdk-<主版本>\` 不存在 | §4.5 下发 Java 运行时；或核对运行参数里的 Java 主版本 |
 | 玩家一直停在遮罩，最后超时结束 | 云机客户端没进服（IP 不符 / 进服失败 / 服务器拒入） | 看 MC 服务器日志与在线列表；确认 `cloud.reveal.startup-timeout-seconds`；检查 `plugins/WebGame/config.yml` 的 `tunnel.public-base` / 服务器地址 |
 | 进服后掉线，页面已揭幕 | 1.20.1 冷世界加载超过客户端 30 s 超时（已自动重试一次）；或 **1.16.5 及更老客户端的自动进服竞态**（已知问题，老版 `--server` 自动进服可能抢在资源重载前） | 1.20.1 无需处理（`join-retry-enabled` 自动重拉一次）；1.16.5 属已知缺陷，待修 |
 | 保存并重启后玩家页面出现「客户端发生改动，正在重启…」 | 正常现象 | 重新进服后自动揭幕，无需干预 |
 | WebRTC 模式「媒体路径失败」 | UDP 40000–40049 没放行 | `--inbound` 补规则；或 `mode = 'websockets'` |
 | 画面黑屏 / 只有 1024×768 | 进程在 session 0；或分辨率/显卡不对 | 确认任务跑在登录桌面账户、`(Get-Process stream-server).SessionId = 1`；设分辨率 1920×1080 |
-| 大包下发失败（502 / 进度卡 0） | 包 > 200 MB 超网关水位 | 改公网直链，或 ssh 直送 `<安装根>\games\clients\<解包目录>\` |
+| 大包下发失败（502 / 进度卡 0） | 包 > 200 MB 超网关水位 | 改公网直链，或 ssh 直送 `<安装根>\resources\game\minecraft\clients\<解包目录>\` |
 
 更多诊断：`stream-server.exe --diagnose`、`stream-setting.exe --diagnose`、`--selfcheck`、`--print-config`；配置改坏用 `--ops rollback` 回上一份快照。
 
@@ -529,7 +533,7 @@ pwsh toolchain/deploy.ps1 -PackageOnly                       # 只构建 + 打�
 #   cloud-stream.msi            WiX MSI（需要 WiX；批量 / 静默）
 #   cloud-stream\               解开后的运行根（= 云机安装根内容）
 #   cloud-stream.zip            上面这个目录的 zip
-# 云机会话代理（进包到 <安装根>\tools\agent\）单独构建：
+# 云机会话代理（直接放在 <安装根>\ 根目录）单独构建：
 pwsh toolchain\build-cloud-session-agent.ps1
 ```
 
@@ -548,5 +552,5 @@ pwsh toolchain\build-cloud-session-agent.ps1
 | 云机 agent | `http://<云机>:8090`（`/session/prepare`、`/session/status`、`/session/end`、客户端与 JDK 下发等，`X-Cloud-Key` 鉴权） |
 | 云机安装根 | 向导版默认 `C:\Program Files\cloud-stream`；便携单文件默认 `%LOCALAPPDATA%\cloud-stream` |
 | 云机计划任务 | `MCStreamSrv`（`stream-server.exe --run`）、`MCStreamAgent`（`cloud-session-agent.exe --config ...`） |
-| 云机目录 | `games\clients\<解包目录>\`、`games\instances\<id>.json`、`resources\java\jdk-<主版本>\`、`logs\`、`state\binding.json` |
+| 云机目录 | `resources\game\minecraft\clients\<解包目录>\`、`resources\game\minecraft\instances\<id>.json`、`resources\game\minecraft\java\jdk-<主版本>\`、`logs\`、`resources\state\binding.json` |
 | 云机安装报告 / 卸载备份 | `%ProgramData%\cloud-stream\last-install.txt` / `%ProgramData%\cloud-stream\uninstall-backup\` |

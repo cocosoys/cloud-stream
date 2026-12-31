@@ -139,7 +139,7 @@ stream-server.exe --config stream-config.toml --print-config
 放行 22、写入公钥并**先自测再关密码登录**，见 `docs/deploy-ssh-access.md`。
 
 服务进程自己会做两件事，不需要人守着：`--run` 起来的进程另起一个 `--probe`
-子进程探 loopback（最多 30 秒），把结果写成 `logs\watchdog.log` 里的一行
+子进程探 loopback（最多 30 秒），把结果写成 `resources\logs\watchdog.log` 里的一行
 `PREFLIGHT listening on 8080 after N probe(s)` 或 `PREFLIGHT NOT listening ...`
 加三条候选原因。所以“启动了但打不开”永远有带时间戳的一行可查。
 
@@ -176,7 +176,7 @@ cd target\output\cloud-stream
 | `--video-codec` | `vp9` | 视频编码：`vp9` / `vp8` / `h264`。`h264` 是硬编与 Safari/WebCodecs 兼容的通道，软编下也能跑 |
 | `--webrtc-udp-port-min` / `--webrtc-udp-port-max` | `40000` / `40049` | ICE 只会绑这一段 UDP（含两端），让防火墙规则写得出来。改了要让规则跟上：管理员跑一次 `stream-setting.exe --inbound`；程序规则 `cloud-stream app` 仍覆盖任意端口 |
 | `--tune` | `tuned` | 软编实时参数组；`legacy` 复现 #95 之前的参数，仅用于同机 A/B |
-| `--log` | `logs\stream-server.log` | 日志落盘路径 |
+| `--log` | `resources\logs\stream-server.log` | 日志落盘路径 |
 | `--no-hdr` | — | 关闭 HDR 采集路径 |
 | `--restore-mic` | — | 只把上次遗留的默认录音设备还原，然后立刻退出（不绑端口、不开日志）。给卸载流程用；没有遗留记录时打印 `MICRESTORE nothing-to-do` |
 
@@ -219,4 +219,4 @@ cd target\output\cloud-stream
 
 - `vendor/` 下三个 crate 是 RustDesk / scrap 的**魔改副本**，改动随本仓库一起演进，
   不跟随上游。`vendor/hbb_common/tests/data/*.pem` 是上游测试固件，非私钥。
-- 日志默认落在工作目录的 `logs\stream-server.log`，不入库。
+- 日志默认落在工作目录的 `resources\logs\stream-server.log`，不入库。

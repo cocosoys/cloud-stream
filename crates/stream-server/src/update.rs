@@ -49,11 +49,14 @@
 //! 合格证不该在下一次保养时被换成新车的那张。要覆盖得显式 `--update-overwrite-config`。
 
 use std::cmp::Ordering;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Serialize;
+use flate2::read::DeflateDecoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::ops;
 
@@ -92,7 +95,12 @@ pub fn default_source_dir(root: &Path) -> PathBuf {
 ///
 /// `resources/state`：快照就住在里面，把包里的空目录盖上去等于抹掉全部回退历史。
 /// `resources/logs`：目标机的日志是这台机器的运行记录，不是包的内容。
-const PROTECTED_DIRS: &[&str] = &[crate::layout::STATE_DIR, crate::layout::LOGS_DIR];
+const PROTECTED_DIRS: &[&str] = &[
+    crate::layout::STATE_DIR,
+    crate::layout::LOGS_DIR,
+    crate::layout::GAME_DIR,
+    crate::layout::DIAGNOSTICS_DIR,
+];
 
 /// 只属于这台机器的文件（相对运行根）。包里有同名的也不覆盖（除非显式要求）。
 const IDENTITY_FILES: &[&str] = &[
@@ -100,6 +108,486 @@ const IDENTITY_FILES: &[&str] = &[
     crate::layout::CERT_FILE,
     crate::layout::KEY_FILE,
 ];
+
+/// 热更新包（zip）里的受管程序白名单。配置/state/logs/game/diagnostics 永远不进包。
+const MANAGED_ROOT_FILES: &[&str] = &[
+    "stream-server.exe",
+    "cloud-session-agent.exe",
+    "vigemclient.dll",
+    "vcruntime140.dll",
+];
+
+const MANAGED_DIRS: &[&str] = &["resources/web/", "resources/agent/"];
+
+const PROTECTED_PREFIXES: &[&str] = &[
+    "resources/config/",
+    "resources/state/",
+    "resources/logs/",
+    "resources/game/",
+    "resources/diagnostics/",
+];
+
+const MANIFEST_REL: &str = crate::layout::MANIFEST_FILE;
+
+/// 更新包里每个受管文件的 SHA-256 与大小。`resources/manifest.json` 里
+/// 除了原有的整包信息，还带这一份 `files` 列表；zip 更新时按它逐文件校验。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PackageManifest {
+    #[serde(default)]
+    pub files: Vec<PackageFile>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub built_at: Option<String>,
+}
+
+/// 路径归一化 + 安全检查：统一 `/`，拒绝绝对路径、`..`、盘符和空组件。
+fn safe_rel_path(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+    {
+        return Err(format!("更新包包含非法路径：{raw:?}"));
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("更新包包含越界路径：{raw:?}"));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+fn is_managed_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if lower == MANIFEST_REL {
+        return true;
+    }
+    if MANAGED_ROOT_FILES.iter().any(|f| f.eq_ignore_ascii_case(&lower)) {
+        return true;
+    }
+    MANAGED_DIRS
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) && lower.len() > prefix.len())
+}
+
+fn is_protected_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    PROTECTED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// 旧清单里列过、新版包里已经删掉的受管文件才允许清理。根程序与 manifest
+/// 不靠清单删除（避免配置缺失时误删 exe）；只清 web/agent 这类纯资源文件。
+fn is_removable_stale_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    MANAGED_DIRS
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) && lower.len() > prefix.len())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: 打不开: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("{}: 读失败: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// 更新包是 zip 时解到 `resources/state/upgrade/staging-<pid>`。只解受管路径，
+/// 拒绝 zip-slip；解完逐文件核对 manifest 里的 SHA-256（缺文件/多文件都报错）。
+pub fn extract_update_zip(zip_path: &Path, root: &Path) -> Result<(PathBuf, PackageManifest), String> {
+    let entries = read_zip_directory(zip_path)?;
+    let manifest_entry = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(MANIFEST_REL))
+        .ok_or_else(|| format!("更新包缺少 {MANIFEST_REL}（无法校验文件哈希）"))?;
+    let manifest_raw = read_zip_entry(zip_path, manifest_entry)?;
+    let manifest: PackageManifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| format!("{MANIFEST_REL} 解析失败：{e}"))?;
+    if manifest.files.is_empty() {
+        return Err(format!("{MANIFEST_REL} 里没有 files 清单，拒绝无校验更新"));
+    }
+
+    let mut expected = std::collections::HashMap::new();
+    for f in &manifest.files {
+        let rel = safe_rel_path(&f.path)?;
+        if rel != f.path || !is_managed_path(&rel) || rel.eq_ignore_ascii_case(MANIFEST_REL) {
+            return Err(format!("{MANIFEST_REL} 含有非受管或非规范路径：{}", f.path));
+        }
+        if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{MANIFEST_REL} 中 {} 的 sha256 不合法", f.path));
+        }
+        if expected.insert(rel.clone(), f.clone()).is_some() {
+            return Err(format!("{MANIFEST_REL} 里路径重复：{rel}"));
+        }
+    }
+
+    let staging_root = layout_upgrade_dir(root).join(format!("staging-{}", std::process::id()));
+    if staging_root.exists() {
+        let _ = fs::remove_dir_all(&staging_root);
+    }
+    fs::create_dir_all(&staging_root)
+        .map_err(|e| format!("{}: 建暂存目录失败: {e}", staging_root.display()))?;
+
+    let mut seen = std::collections::HashSet::new();
+    let result = (|| -> Result<(), String> {
+        for entry in &entries {
+            if entry.is_dir {
+                continue;
+            }
+            let rel = safe_rel_path(&entry.name)?;
+            if is_protected_path(&rel) {
+                // 完整 bundle zip 里会带模板配置等；更新器永远忽略它们。
+                continue;
+            }
+            if rel.eq_ignore_ascii_case(MANIFEST_REL) {
+                let dest = staging_root.join("resources").join("manifest.json");
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("建目录失败: {e}"))?;
+                }
+                fs::write(&dest, &manifest_raw).map_err(|e| format!("写 manifest 失败: {e}"))?;
+                continue;
+            }
+            if !is_managed_path(&rel) {
+                return Err(format!("更新包包含非受管路径（拒绝）：{rel}"));
+            }
+            let Some(spec) = expected.get(&rel) else {
+                return Err(format!("更新包里的 {rel} 未在 {MANIFEST_REL} 中声明"));
+            };
+            let dest = staging_root.join(ops::string_to_rel(&rel));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: 建目录失败: {e}", parent.display()))?;
+            }
+            let (size, hash) = extract_zip_entry_to_file(zip_path, entry, &dest)?;
+            if size != spec.size {
+                return Err(format!(
+                    "{rel} 大小不符：manifest {} 字节，实际 {size} 字节",
+                    spec.size
+                ));
+            }
+            if hash != spec.sha256.to_ascii_lowercase() {
+                return Err(format!("{rel} SHA-256 不符：manifest 校验失败"));
+            }
+            seen.insert(rel);
+        }
+        for rel in expected.keys() {
+            if !seen.contains(rel) {
+                return Err(format!("更新包缺少清单里声明的文件：{rel}"));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(err);
+    }
+    Ok((staging_root, manifest))
+}
+
+fn layout_upgrade_dir(root: &Path) -> PathBuf {
+    root.join(crate::layout::UPGRADE_DIR)
+}
+
+#[derive(Debug, Clone)]
+struct ZipEntry {
+    name: String,
+    is_dir: bool,
+    flags: u16,
+    method: u16,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+}
+
+fn le_u16(buf: &[u8], off: usize) -> Result<u16, String> {
+    let b = buf
+        .get(off..off + 2)
+        .ok_or_else(|| "zip 文件结构截断".to_owned())?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn le_u32(buf: &[u8], off: usize) -> Result<u32, String> {
+    let b = buf
+        .get(off..off + 4)
+        .ok_or_else(|| "zip 文件结构截断".to_owned())?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_zip_directory(path: &Path) -> Result<Vec<ZipEntry>, String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: 打不开: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("{}: 读元信息失败: {e}", path.display()))?
+        .len();
+    if len < 22 {
+        return Err(format!("{}: 不是有效 zip（文件太小）", path.display()));
+    }
+    let tail_len = len.min(65_557) as usize;
+    file.seek(SeekFrom::Start(len - tail_len as u64))
+        .map_err(|e| format!("zip 定位失败: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("zip 读取目录尾失败: {e}"))?;
+    let eocd = tail
+        .windows(4)
+        .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or_else(|| format!("{}: 不是有效 zip（找不到 EOCD）", path.display()))?;
+    let total = le_u16(&tail, eocd + 10)? as usize;
+    let cd_size = le_u32(&tail, eocd + 12)? as u64;
+    let cd_offset = le_u32(&tail, eocd + 16)? as u64;
+    if total == 0xffff || cd_size == 0xffff_ffff || cd_offset == 0xffff_ffff {
+        return Err("不支持 ZIP64 更新包，请重新用普通 zip 打包".to_owned());
+    }
+    let cd_size = cd_size as usize;
+    if cd_offset + cd_size as u64 > len {
+        return Err("zip 中央目录越界".to_owned());
+    }
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("zip 定位中央目录失败: {e}"))?;
+    let mut cd = vec![0u8; cd_size];
+    file.read_exact(&mut cd)
+        .map_err(|e| format!("zip 读取中央目录失败: {e}"))?;
+
+    let mut entries = Vec::with_capacity(total);
+    let mut pos = 0usize;
+    for _ in 0..total {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return Err("zip 中央目录项损坏".to_owned());
+        }
+        let flags = le_u16(&cd, pos + 8)?;
+        let method = le_u16(&cd, pos + 10)?;
+        let csize = le_u32(&cd, pos + 20)? as u64;
+        let usize_ = le_u32(&cd, pos + 24)? as u64;
+        let name_len = le_u16(&cd, pos + 28)? as usize;
+        let extra_len = le_u16(&cd, pos + 30)? as usize;
+        let comment_len = le_u16(&cd, pos + 32)? as usize;
+        let local_off = le_u32(&cd, pos + 42)? as u64;
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd.len() {
+            return Err("zip 文件名越界".to_owned());
+        }
+        let name = String::from_utf8_lossy(&cd[name_start..name_end]).into_owned();
+        if flags & 1 != 0 {
+            return Err(format!("不支持加密 zip 条目：{name}"));
+        }
+        if method != 0 && method != 8 {
+            return Err(format!("不支持的 zip 压缩方式 {method}：{name}"));
+        }
+        if csize == 0xffff_ffff || usize_ == 0xffff_ffff || local_off == 0xffff_ffff {
+            return Err("不支持 ZIP64 更新包".to_owned());
+        }
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+        entries.push(ZipEntry {
+            name,
+            is_dir,
+            flags,
+            method,
+            compressed_size: csize,
+            uncompressed_size: usize_,
+            local_header_offset: local_off,
+        });
+        pos = name_end + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+fn zip_entry_data_start(file: &mut File, entry: &ZipEntry) -> Result<u64, String> {
+    file.seek(SeekFrom::Start(entry.local_header_offset))
+        .map_err(|e| format!("zip 定位本地头失败: {e}"))?;
+    let mut head = [0u8; 30];
+    file.read_exact(&mut head)
+        .map_err(|e| format!("zip 读取本地头失败: {e}"))?;
+    if &head[0..4] != b"PK\x03\x04" {
+        return Err(format!("zip 本地头签名不对：{}", entry.name));
+    }
+    let name_len = u16::from_le_bytes([head[26], head[27]]) as u64;
+    let extra_len = u16::from_le_bytes([head[28], head[29]]) as u64;
+    Ok(entry.local_header_offset + 30 + name_len + extra_len)
+}
+
+fn zip_entry_reader<'a>(
+    file: &'a mut File,
+    entry: &ZipEntry,
+) -> Result<Box<dyn Read + 'a>, String> {
+    let start = zip_entry_data_start(file, entry)?;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("zip 定位数据失败: {e}"))?;
+    let limited = file.take(entry.compressed_size);
+    match entry.method {
+        0 => Ok(Box::new(limited)),
+        8 => Ok(Box::new(DeflateDecoder::new(limited))),
+        other => Err(format!("不支持的 zip 压缩方式 {other}")),
+    }
+}
+
+fn read_zip_entry(path: &Path, entry: &ZipEntry) -> Result<Vec<u8>, String> {
+    if entry.uncompressed_size > 4 * 1024 * 1024 {
+        return Err(format!("{}: manifest 过大", entry.name));
+    }
+    let mut file = File::open(path).map_err(|e| format!("{}: 打不开: {e}", path.display()))?;
+    let mut reader = zip_entry_reader(&mut file, entry)?;
+    let mut out = Vec::new();
+    reader
+        .read_to_end(&mut out)
+        .map_err(|e| format!("读取 {} 失败: {e}", entry.name))?;
+    if out.len() as u64 != entry.uncompressed_size {
+        return Err(format!("{}: 解压大小不符", entry.name));
+    }
+    Ok(out)
+}
+
+fn extract_zip_entry_to_file(
+    path: &Path,
+    entry: &ZipEntry,
+    dest: &Path,
+) -> Result<(u64, String), String> {
+    let mut file = File::open(path).map_err(|e| format!("{}: 打不开: {e}", path.display()))?;
+    let mut reader = zip_entry_reader(&mut file, entry)?;
+    let out = File::create(dest).map_err(|e| format!("{}: 创建失败: {e}", dest.display()))?;
+    let mut writer = BufWriter::new(out);
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("解压 {} 失败: {e}", entry.name))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > entry.uncompressed_size {
+            return Err(format!("{}: 解压后超出声明大小", entry.name));
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("{}: 写失败: {e}", dest.display()))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("{}: 刷新失败: {e}", dest.display()))?;
+    if size != entry.uncompressed_size {
+        return Err(format!(
+            "{}: 解压大小不符（期望 {}，实际 {size}）",
+            entry.name, entry.uncompressed_size
+        ));
+    }
+    let hash = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((size, hash))
+}
+
+/// 校验同目录的 `<zip>.sha256`（如果存在）。发布构建会生成它；手工拷贝只带 zip
+/// 也能靠包内 manifest 校验各文件哈希。
+fn verify_zip_sidecar(path: &Path) -> Result<Option<String>, String> {
+    let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
+    if !sidecar.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&sidecar)
+        .map_err(|e| format!("{}: 读失败: {e}", sidecar.display()))?;
+    let want = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{}: sha256 格式不合法", sidecar.display()));
+    }
+    let got = sha256_file(path)?;
+    if got != want {
+        return Err(format!(
+            "{}: SHA-256 不符（期望 {want}，实际 {got}）",
+            path.display()
+        ));
+    }
+    Ok(Some(got))
+}
+
+/// 默认源：`%ProgramData%\cloud-stream\update`（目录），不存在时找同目录最新的
+/// `cloud-stream-update-*.zip`。`--update-from` 可以直接指目录或 zip 文件。
+fn default_source_path(root: &Path) -> Option<PathBuf> {
+    let dir = default_source_dir(root);
+    if dir.is_dir() {
+        return Some(dir);
+    }
+    let parent = dir.parent()?;
+    let mut zips: Vec<PathBuf> = fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        lower.starts_with("cloud-stream-update-") && lower.ends_with(".zip")
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    zips.sort();
+    zips.pop()
+}
+
+/// 安装根里现有的 `resources/manifest.json`（可能来自旧部署，没有 files）。
+fn load_installed_manifest(root: &Path) -> Option<PackageManifest> {
+    let path = root.join(MANIFEST_REL);
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn load_source_manifest(source: &Path) -> Option<PackageManifest> {
+    let path = source.join(MANIFEST_REL);
+    let text = fs::read_to_string(path).ok()?;
+    let manifest: PackageManifest = serde_json::from_str(&text).ok()?;
+    if manifest.files.is_empty() {
+        None
+    } else {
+        Some(manifest)
+    }
+}
 
 /// 每次 apply 之前自动留的那一份的标签。不带 `pre-` 以外的含义，但默认的回滚
 /// 目标会跳过 `pre-rollback`，这一份不会被跳过 —— 它正是"更新失败退回去"的
@@ -179,6 +667,8 @@ pub enum Action {
     Same,
     /// 内容不同，但这台机器的身份文件，跳过。
     Keep,
+    /// 旧版 manifest 里列过、新包已经不再包含的受管文件，删除。
+    Remove,
 }
 
 impl Action {
@@ -188,6 +678,7 @@ impl Action {
             Action::Replace => "replace",
             Action::Same => "same",
             Action::Keep => "keep",
+            Action::Remove => "remove",
         }
     }
 }
@@ -231,9 +722,12 @@ impl CheckReport {
     pub fn keep(&self) -> usize {
         self.plan.iter().filter(|e| e.action == Action::Keep).count()
     }
+    pub fn remove(&self) -> usize {
+        self.plan.iter().filter(|e| e.action == Action::Remove).count()
+    }
     /// 需要动的文件数。0 表示"已经在目标版本上"。
     pub fn changes(&self) -> usize {
-        self.add() + self.replace()
+        self.add() + self.replace() + self.remove()
     }
 }
 
@@ -246,6 +740,8 @@ pub struct ApplyReport {
     /// 覆盖之前自动留的那一份。
     pub snapshot: String,
     pub written: Vec<String>,
+    /// 被清理掉的旧版受管文件（新包不再包含的资源）。
+    pub removed: Vec<String>,
     /// (路径, 说明)：被占用、改成 `.rollback-old` 之后才拷进去的。
     pub stashed: Vec<(String, String)>,
     pub unchanged: usize,
@@ -367,12 +863,55 @@ pub fn plan(
             size,
         });
     }
+
+    // 依据新旧 manifest 清理旧版已删除的受管资源（前端带哈希 chunk 改名后最常见）。
+    if let (Some(old), Some(new)) = (load_installed_manifest(root), load_source_manifest(source)) {
+        let new_paths: std::collections::HashSet<String> = new
+            .files
+            .iter()
+            .map(|f| f.path.to_ascii_lowercase())
+            .chain(std::iter::once(MANIFEST_REL.to_owned()))
+            .collect();
+        let planned: std::collections::HashSet<String> = entries
+            .iter()
+            .map(|e| e.path.to_ascii_lowercase())
+            .collect();
+        for old_file in &old.files {
+            let rel = old_file.path.replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            if !is_removable_stale_path(&rel)
+                || !is_managed_path(&rel)
+                || new_paths.contains(&lower)
+                || planned.contains(&lower)
+            {
+                continue;
+            }
+            if root.join(ops::string_to_rel(&rel)).is_file() {
+                entries.push(PlanEntry {
+                    path: rel,
+                    action: Action::Remove,
+                    size: 0,
+                });
+            }
+        }
+    }
+
     // 覆盖顺序：exe 最后。半路失败时，正在运行的这份至少还是完整的 —— 一个
     // 停在中间状态的目录（新 DLL + 旧 exe）比"几乎没动"更难救。
+    // 删旧资源放在普通文件之后、exe 之前，避免前端半更新时缺文件。
     entries.sort_by(|a, b| {
-        let a_exe = a.path.eq_ignore_ascii_case("stream-server.exe");
-        let b_exe = b.path.eq_ignore_ascii_case("stream-server.exe");
-        a_exe.cmp(&b_exe).then_with(|| a.path.cmp(&b.path))
+        let rank = |e: &PlanEntry| {
+            if e.path.eq_ignore_ascii_case("stream-server.exe") {
+                2u8
+            } else if e.action == Action::Remove {
+                1u8
+            } else {
+                0u8
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.path.cmp(&b.path))
     });
     Ok(entries)
 }
@@ -546,6 +1085,25 @@ pub fn apply(
             }
             Action::Keep => {
                 report.kept.push(entry.path.clone());
+                continue;
+            }
+            Action::Remove => {
+                let rel = ops::string_to_rel(&entry.path);
+                let target = root.join(&rel);
+                match fs::remove_file(&target) {
+                    Ok(()) => report.removed.push(entry.path.clone()),
+                    Err(err) if !target.exists() => {
+                        let _ = err;
+                    }
+                    Err(err) => {
+                        report.error = Some(format!(
+                            "{} 删不掉：{err}；已回滚到 {}",
+                            entry.path, snapshot.id
+                        ));
+                        rollback_or_keep(root, backups, &snapshot.id, &mut report);
+                        return Ok(report);
+                    }
+                }
                 continue;
             }
             Action::Add | Action::Replace => {}
@@ -742,11 +1300,12 @@ impl Request {
         }
     }
 
-    /// 实际用的包目录：`--update-from` 优先，其次 exe 旁的 `update\`。
+    /// 实际用的更新包：`--update-from` 优先（目录或 zip）；否则先看默认目录，
+    /// 再找 `%ProgramData%\cloud-stream` 下最新的 `cloud-stream-update-*.zip`。
     fn source(&self, root: &Path) -> PathBuf {
         self.from
             .clone()
-            .unwrap_or_else(|| default_source_dir(root))
+            .unwrap_or_else(|| default_source_path(root).unwrap_or_else(|| default_source_dir(root)))
     }
 }
 
@@ -758,9 +1317,19 @@ fn human_bytes(bytes: u64) -> String {
 ///
 /// 输出口径与 `--ops` / `--print-config` 一致：**stdout 只有结果**，解释走
 /// stderr。`--update-json` 时 stdout 是一个 JSON 对象。
+/// 解压到 `resources/state/upgrade/staging-<pid>` 的临时目录，命令结束即删除。
+struct StagingGuard(Option<PathBuf>);
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub fn execute(request: &Request) -> i32 {
     let root = ops::run_root();
-    let source = request.source(&root);
+    let raw_source = request.source(&root);
     let backups = request
         .dir
         .clone()
@@ -770,13 +1339,45 @@ pub fn execute(request: &Request) -> i32 {
         None => return ops::EXIT_USAGE,
     };
 
-    if !source.is_dir() {
+    if !raw_source.exists() {
         eprintln!(
-            "update: 找不到更新包目录 {}（把新的一包解到那里，或用 --update-from 指定）",
-            source.display()
+            "update: 找不到更新包 {}（请提供更新包目录或 cloud-stream-update-<version>.zip，或用 --update-from 指定）",
+            raw_source.display()
         );
         return ops::EXIT_MISSING;
     }
+
+    let mut staging = StagingGuard(None);
+    let source = if raw_source.is_file() {
+        let is_zip = raw_source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("zip"))
+            .unwrap_or(false);
+        if !is_zip {
+            eprintln!("update: {} 不是 zip 更新包", raw_source.display());
+            return ops::EXIT_FAILED;
+        }
+        if let Err(err) = verify_zip_sidecar(&raw_source) {
+            eprintln!("update: {err}");
+            return ops::EXIT_FAILED;
+        }
+        match extract_update_zip(&raw_source, &root) {
+            Ok((path, manifest)) => {
+                if let Some(v) = manifest.version.as_deref() {
+                    log::info!("update: 已解压并校验更新包 {v} -> {}", path.display());
+                }
+                staging.0 = Some(path.clone());
+                path
+            }
+            Err(err) => {
+                eprintln!("update: {err}");
+                return ops::EXIT_FAILED;
+            }
+        }
+    } else {
+        raw_source
+    };
 
     match verb {
         Verb::Check => {
@@ -809,14 +1410,18 @@ pub fn execute(request: &Request) -> i32 {
                     (None, None) => println!("available: 未知"),
                 }
                 println!(
-                    "plan:      {} 覆盖 / {} 新增 / {} 相同 / {} 保留",
+                    "plan:      {} 覆盖 / {} 新增 / {} 删除 / {} 相同 / {} 保留",
                     report.replace(),
                     report.add(),
+                    report.remove(),
                     report.same(),
                     report.keep()
                 );
                 for entry in &report.plan {
-                    if matches!(entry.action, Action::Add | Action::Replace | Action::Keep) {
+                    if matches!(
+                        entry.action,
+                        Action::Add | Action::Replace | Action::Remove | Action::Keep
+                    ) {
                         println!(
                             "  {:<8} {:<40} {}",
                             entry.action.label(),
@@ -880,16 +1485,17 @@ pub fn execute(request: &Request) -> i32 {
                         } else {
                             println!("dry-run: 不会写任何文件");
                             println!(
-                                "plan:     {} 覆盖 / {} 新增 / {} 相同 / {} 保留",
+                                "plan:     {} 覆盖 / {} 新增 / {} 删除 / {} 相同 / {} 保留",
                                 report.replace(),
                                 report.add(),
+                                report.remove(),
                                 report.same(),
                                 report.keep()
                             );
                             for entry in &report.plan {
                                 if matches!(
                                     entry.action,
-                                    Action::Add | Action::Replace | Action::Keep
+                                    Action::Add | Action::Replace | Action::Remove | Action::Keep
                                 ) {
                                     println!(
                                         "  {:<8} {:<40} {}",
@@ -939,11 +1545,15 @@ pub fn execute(request: &Request) -> i32 {
                     None => println!("to:        （未改动版本；{}）", report.expectation),
                 }
                 println!(
-                    "written:   {}（{} 相同，{} 保留）",
+                    "written:   {}（{} 相同，{} 保留，{} 删除）",
                     report.written.len(),
                     report.unchanged,
-                    report.kept.len()
+                    report.kept.len(),
+                    report.removed.len()
                 );
+                for path in &report.removed {
+                    println!("  removed  {path}  —— 新版已不再包含，已清理");
+                }
                 for (path, why) in &report.stashed {
                     println!("  stashed  {path}  —— {why}");
                 }
@@ -1091,35 +1701,37 @@ mod tests {
     fn identity_files_are_kept_unless_asked() {
         let root = TempDir::new("root-id");
         let pkg = TempDir::new("pkg-id");
-        root.write("stream-config.toml", b"fps = 15");
-        pkg.write("stream-config.toml", b"fps = 60");
-        pkg.write("cert.pem", b"template");
+        root.write("resources/config/stream-config.toml", b"fps = 15");
+        pkg.write("resources/config/stream-config.toml", b"fps = 60");
+        pkg.write("resources/config/cert.pem", b"template");
 
         let entries = plan(&pkg.0, &root.0, false).expect("比对应当成功");
         assert!(entries
             .iter()
-            .all(|e| e.path != "stream-config.toml" || e.action == Action::Keep));
+            .all(|e| e.path != "resources/config/stream-config.toml" || e.action == Action::Keep));
 
         let forced = plan(&pkg.0, &root.0, true).expect("比对应当成功");
         assert!(forced
             .iter()
-            .all(|e| e.path != "stream-config.toml" || e.action == Action::Replace));
+            .all(|e| e.path != "resources/config/stream-config.toml" || e.action == Action::Replace));
     }
 
-    /// 子目录里的同名文件不是"这台机器的身份"，它属于前端资源。
+    /// 身份文件只认新布局下 config 目录里的固定路径。
     #[test]
     fn identity_detection_is_top_level_only() {
-        assert!(is_identity("cert.pem"));
-        assert!(is_identity("STREAM-CONFIG.TOML"));
-        assert!(!is_identity("assets/cert.pem"));
+        assert!(is_identity("resources/config/cert.pem"));
+        assert!(is_identity("resources/config/stream-config.toml"));
+        assert!(!is_identity("resources/web/selkies-web/cert.pem"));
+        assert!(!is_identity("cert.pem"));
     }
 
     #[test]
     fn state_and_logs_never_come_from_the_package() {
         let root = TempDir::new("root-skip");
         let pkg = TempDir::new("pkg-skip");
-        pkg.write("state/backups/x/manifest.json", b"{}");
-        pkg.write("logs/stream-server.log", b"noise");
+        pkg.write("resources/state/backups/x/manifest.json", b"{}");
+        pkg.write("resources/logs/stream-server.log", b"noise");
+        pkg.write("resources/game/minecraft/clients/a.txt", b"data");
         pkg.write("ok.txt", b"ok");
         let entries = plan(&pkg.0, &root.0, false).expect("比对应当成功");
         assert_eq!(entries.len(), 1, "只有 ok.txt 该进清单：{entries:?}");
@@ -1290,5 +1902,144 @@ mod tests {
     fn bare_update_flag_is_usage_error_not_startup() {
         let parsed = Request::parse(&["--update".into()]).expect("应当识别出 --update");
         assert!(parsed.is_err());
+    }
+
+    fn build_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let off = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&off.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_update_extracts_verifies_removes_stale_and_preserves_config() {
+        let root = TempDir::new("root-zip");
+        let work = TempDir::new("work-zip");
+        root.write(
+            "resources/manifest.json",
+            br#"{"files":[{"path":"resources/web/selkies-web/old.js","size":3,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        );
+        root.write("resources/web/selkies-web/old.js", b"old");
+        root.write("resources/config/stream-config.toml", b"fps = 30");
+        let index = b"<html>new</html>";
+        let newjs = b"console.log(1)";
+        let manifest = format!(
+            r#"{{"version":"9.9.9","files":[{{"path":"resources/web/selkies-web/index.html","size":{},"sha256":"{}"}},{{"path":"resources/web/selkies-web/new.js","size":{},"sha256":"{}"}}]}}"#,
+            index.len(),
+            sha256_bytes(index),
+            newjs.len(),
+            sha256_bytes(newjs)
+        );
+        let zip_bytes = build_stored_zip(&[
+            ("resources/manifest.json", manifest.as_bytes()),
+            ("resources/web/selkies-web/index.html", index),
+            ("resources/web/selkies-web/new.js", newjs),
+            ("resources/config/stream-config.toml", b"fps = 60"),
+        ]);
+        let zip = work.0.join("cloud-stream-update-9.9.9.zip");
+        fs::write(&zip, zip_bytes).unwrap();
+
+        let (staging, parsed) = extract_update_zip(&zip, &root.0).expect("zip 应该解压并校验成功");
+        assert_eq!(parsed.version.as_deref(), Some("9.9.9"));
+        assert!(
+            !staging.join("resources/config/stream-config.toml").exists(),
+            "配置目录永远不能被解进更新包"
+        );
+        let entries = plan(&staging, &root.0, false).expect("plan");
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "resources/web/selkies-web/old.js" && e.action == Action::Remove));
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "resources/web/selkies-web/index.html" && e.action == Action::Add));
+
+        let report = apply(&root.0, &staging, &root.backups(), &Expect::NotShipped, false)
+            .expect("apply");
+        assert!(report.error.is_none(), "{:?}", report.error);
+        assert_eq!(root.read("resources/config/stream-config.toml"), b"fps = 30");
+        assert_eq!(root.read("resources/web/selkies-web/index.html"), index);
+        assert!(!root.exists("resources/web/selkies-web/old.js"));
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn zip_update_rejects_path_traversal_and_bad_hash() {
+        let root = TempDir::new("root-zip-bad");
+        let work = TempDir::new("work-zip-bad");
+        let ok = b"ok";
+        let manifest = format!(
+            r#"{{"files":[{{"path":"resources/web/ok.js","size":2,"sha256":"{}"}}]}}"#,
+            "0".repeat(64)
+        );
+        let bad_hash_zip = build_stored_zip(&[
+            ("resources/manifest.json", manifest.as_bytes()),
+            ("resources/web/ok.js", ok),
+        ]);
+        let p1 = work.0.join("badhash.zip");
+        fs::write(&p1, bad_hash_zip).unwrap();
+        let err = extract_update_zip(&p1, &root.0).expect_err("哈希不符必须拒绝");
+        assert!(err.contains("SHA-256"), "{err}");
+        assert!(!root.0.join("resources/web/ok.js").exists());
+
+        let good_manifest = format!(
+            r#"{{"files":[{{"path":"resources/web/ok.js","size":2,"sha256":"{}"}}]}}"#,
+            sha256_bytes(ok)
+        );
+        let slip_zip = build_stored_zip(&[
+            ("resources/manifest.json", good_manifest.as_bytes()),
+            ("../evil.txt", b"x"),
+        ]);
+        let p2 = work.0.join("slip.zip");
+        fs::write(&p2, slip_zip).unwrap();
+        let err = extract_update_zip(&p2, &root.0).expect_err("zip-slip 必须拒绝");
+        assert!(err.contains("越界") || err.contains("非法"), "{err}");
+        assert!(!root.0.join("evil.txt").exists());
+        assert!(!root.0.join("../evil.txt").exists());
     }
 }

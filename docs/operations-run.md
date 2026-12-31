@@ -30,7 +30,7 @@ stream-server.exe --run
 |---|---|---|
 | `--config` | `stream-config.toml`，其次 `config.toml` | **拒绝启动**（退出码 2） |
 | `--dist` | `<根>\selkies-web` | 照常启动，`watchdog.log` 记一行（页面会 404） |
-| `--log` | `<根>\logs\stream-server.log` | 建不出目录就拒绝启动 |
+| `--log` | `<根>\resources\logs\stream-server.log` | 建不出目录就拒绝启动 |
 | `--tls-cert` / `--tls-key` | `<根>\cert.pem` + `key.pem` | 走明文 HTTP，记一行（剪贴板同步关闭） |
 | `--upload-dir` | `%USERPROFILE%\Desktop`，没有则 `%USERPROFILE%` | 不起就跳过 |
 | `--auth-token` | `<根>\auth-token.txt` 的第一行**非空**内容 | 没有令牌，记一行（`/api/*` 对能连上端口的人开放） |
@@ -91,8 +91,8 @@ GUI 子系统的进程不会。
 
 | 文件 | 写什么 | 谁写 |
 |---|---|---|
-| `logs\watchdog.log` | 起没起来、为什么没起来、这次推导出了什么 | `run.rs`、`boot.rs`（panic）、`app.rs`（配置错） |
-| `logs\stream-server.log` | 起来之后发生了什么 | 服务自己（flexi_logger） |
+| `resources\logs\watchdog.log` | 起没起来、为什么没起来、这次推导出了什么 | `run.rs`、`boot.rs`（panic）、`app.rs`（配置错） |
+| `resources\logs\stream-server.log` | 起来之后发生了什么 | 服务自己（flexi_logger） |
 | `logs\crash.log` | panic 的现场 | `boot.rs` 的 panic hook |
 
 分开的理由：任务每分钟触发一次，把"已有一个实例在跑"混进服务日志会把真正的

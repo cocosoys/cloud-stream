@@ -38,17 +38,27 @@ stream-server.exe --update apply    覆盖 + 验证，失败自动回滚
 
 ## 2. 更新包放哪，长什么样
 
-默认位置：
+推荐形态是 `deploy.ps1` 产出的 `cloud-stream-update-<version>.zip`（同目录附带
+`.sha256`），放在 `%ProgramData%\cloud-stream\` 下，或者用 `--update-from` 指向
+zip 文件。也可以继续用目录形态（`%ProgramData%\cloud-stream\update\`）。
+
+zip 内容只允许受管程序：
 
 ```text
-%ProgramData%\cloud-stream\update\
-    stream-server.exe
-    stream-config.toml
-    selkies-web\...
+stream-server.exe
+cloud-session-agent.exe
+ViGEmClient.dll
+vcruntime140.dll
+resources/web/selkies-web/...
+resources/agent/...
+resources/manifest.json
 ```
 
-就是 `deploy.ps1` 打出来的那种目录形态，和安装目录同构。用 `--update-from`
-可以指到任何地方。
+`resources/manifest.json` 带 `files` 清单（每个受管文件的路径、大小、SHA-256），
+更新器解压到 `resources/state/upgrade/staging-<pid>` 后逐文件校验；拒绝 zip-slip、
+拒绝未声明或非受管路径。配置（`resources/config/**`）、`resources/state/**`、
+`resources/logs/**`、`resources/game/**`、`resources/diagnostics/**` 即使出现在
+zip 里也不会被解压或覆盖。同目录存在 `<zip>.sha256` 时还会先校验整包哈希。
 
 放在 `ProgramData` 而不是"exe 旁边的 `update\`"，有三个理由：
 
@@ -60,20 +70,16 @@ stream-server.exe --update apply    覆盖 + 验证，失败自动回滚
 3. **和卸载备份同一处**（`%ProgramData%\cloud-stream\`）。运维只需要记住
    一个目录。
 
-刻意**不支持** zip 和 URL：那需要引入解压库和一个 HTTP 客户端，而当前的
-部署链本来就是"拷目录到目标机"。真要加，加的是"把 zip 解到 `update\`"这
-一步，而不是改这个模块的语义。
-
 ---
 
 ## 3. 两条不能违反的规则
 
-### 3.1 只增不删
+### 3.1 清理旧受管资源、保留数据
 
-包里有、目录里没有的文件会被加进去；目录里有、包里没有的文件**不动**。
-
-删文件的判断只能靠一份"应该有什么"的清单，而猜错一次就是删掉用户的存档。
-旧版本留下的多余 DLL 占几百 KB，代价远小于误删。
+包里有、目录里没有的文件会被加进去；新旧 manifest 都列出、但新包已经不再
+包含的前端/代理资源（例如带哈希的旧 chunk）会被删除。删除只限
+`resources/web/**` 与 `resources/agent/**`，且必须同时出现在旧 manifest 中；
+根程序、配置、存档和用户数据不会因为“包里没有”而被清理。
 
 ### 3.2 这台机器的身份不覆盖
 

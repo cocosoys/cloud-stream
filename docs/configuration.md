@@ -71,7 +71,7 @@
 | `tune` | `tuned` | `--tune` | `tuned` / `legacy` |
 | `tls_cert` | 空 | `--tls-cert` | 空串 = 不启用 HTTPS |
 | `tls_key` | 空 | `--tls-key` | 同上 |
-| `log` | `logs\stream-server.log` | `--log` | 空串 = 只写标准输出 |
+| `log` | `resources\logs\stream-server.log` | `--log` | 空串 = 只写标准输出 |
 | `input_policy` | `exclusive` | `--input-policy` | `exclusive`（只有持锁会话能操作）/ `shared` |
 | `max_sessions` | `8` | `--max-sessions` | 并发信令会话上限 |
 | `ghost_cursor_idle` | `5` | `--ghost-cursor-idle` | 幽灵指针静止多少秒淡出 |

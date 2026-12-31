@@ -1752,24 +1752,26 @@ mod tests {
     fn snapshot_copies_files_and_skips_logs_and_state() {
         let dir = TempDir::new("snap");
         dir.write("stream-server.exe", "binary");
-        dir.write("dist/index.html", "<html>");
-        dir.write("logs/stream-server.log", "noise");
-        dir.write("state/backups/old/manifest.json", "{}");
+        dir.write("resources/web/selkies-web/index.html", "<html>");
+        dir.write("resources/logs/stream-server.log", "noise");
+        dir.write("resources/state/backups/old/manifest.json", "{}");
 
         let snap = snapshot(&dir.0, &dir.backups(), "test").expect("快照应当成功");
         let paths: Vec<&str> = snap.files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains(&"stream-server.exe"));
-        assert!(paths.contains(&"dist/index.html"));
+        assert!(paths.contains(&"resources/web/selkies-web/index.html"));
         assert!(
-            !paths.iter().any(|p| p.starts_with("logs/")),
+            !paths.iter().any(|p| p.starts_with("resources/logs/")),
             "日志不该进快照：{paths:?}"
         );
         assert!(
-            !paths.iter().any(|p| p.starts_with("state/")),
+            !paths.iter().any(|p| p.starts_with("resources/state/")),
             "state 不该进快照（会自己拷自己）：{paths:?}"
         );
         // 铺平在备份目录下，且内容一致。
-        let copied = snap.files_dir(&dir.backups()).join("dist/index.html");
+        let copied = snap
+            .files_dir(&dir.backups())
+            .join("resources/web/selkies-web/index.html");
         assert_eq!(fs::read_to_string(copied).unwrap(), "<html>");
     }
 

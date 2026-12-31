@@ -689,17 +689,42 @@ function New-DeployBundle {
     $webBytes = ($web | Measure-Object Length -Sum).Sum
     if (-not $webBytes) { $webBytes = 0 }
     $commit = $(try { (& git -C $RepoRoot rev-parse --short HEAD 2>$null) } catch { $null })
+    $verLine = Select-String -Path (Join-Path $RepoRoot 'crates\stream-server\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+    $bundleVersion = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { '0.0.0' }
     # 只统计**已跟踪**文件的改动。未跟踪的临时脚本（`toolchain/tmp-*.py` 这类）
     # 不进包、也不改变产物的来源，但会让 `dirty` 永远为 true —— 一个永远是 true
     # 的字段等于没有，而它本来要回答的是"这个包是不是从一个提交来的"。
     $dirty = $(try { [bool](& git -C $RepoRoot status --porcelain --untracked-files=no 2>$null) } catch { $true })
 
+    # 热更新清单：只列受管程序（根 exe/DLL、web、agent），配置/state/logs/game/diagnostics
+    # 永不在包内。路径统一用 `/`，SHA-256 供更新器逐文件校验。
+    $managedFiles = New-Object System.Collections.Generic.List[object]
+    foreach ($name in @('stream-server.exe', 'cloud-session-agent.exe', 'ViGEmClient.dll', 'vcruntime140.dll')) {
+        $p = Join-Path $BundleDir $name
+        if (Test-Path $p) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $p).Hash.ToLowerInvariant()
+            $managedFiles.Add([ordered]@{ path = $name; size = (Get-Item $p).Length; sha256 = $h })
+        }
+    }
+    foreach ($sub in @('resources\web\selkies-web', 'resources\agent')) {
+        $dir = Join-Path $BundleDir $sub
+        if (Test-Path $dir) {
+            foreach ($f in (Get-ChildItem $dir -Recurse -File)) {
+                $rel = $f.FullName.Substring($BundleDir.Length + 1).Replace('\', '/')
+                $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+                $managedFiles.Add([ordered]@{ path = $rel; size = $f.Length; sha256 = $h })
+            }
+        }
+    }
+
     $manifest = [ordered]@{
         bundle   = 'cloud-stream'
+        version  = $bundleVersion
         layout   = 'root exe/dll; all resources under resources\<config|web|agent|game|state|logs|diagnostics>'
         built_at = (Get-Date).ToString('o')
         commit   = $commit
         dirty    = $dirty
+        files    = @($managedFiles | Sort-Object { $_.path })
         exe      = $(if (Test-Path $exePath) {
                 [ordered]@{ bytes = (Get-Item $exePath).Length; md5 = (Get-Md5 $exePath) }
             } else { $null })
@@ -744,7 +769,30 @@ function New-DeployBundle {
     if (Test-Path $BundleZip) { Remove-LocalPath $BundleZip }
     Compress-Archive -Path (Join-Path $BundleDir '*') -DestinationPath $BundleZip -CompressionLevel Optimal
 
+    $UpdateZip = Join-Path $OutputDir ("cloud-stream-update-{0}.zip" -f $bundleVersion)
+    $UpdateSha = "$UpdateZip.sha256"
+    $UpdateStageDir = Join-Path $OutputDir '.update-stage'
+    if (Test-Path $UpdateZip) { Remove-LocalPath $UpdateZip }
+    if (Test-Path $UpdateSha) { Remove-LocalPath $UpdateSha }
+    if (Test-Path $UpdateStageDir) { Remove-LocalPath $UpdateStageDir }
+    New-Item -ItemType Directory -Force -Path $UpdateStageDir | Out-Null
+    foreach ($mf in $managedFiles) {
+        $src = Join-Path $BundleDir ($mf.path.Replace('/', '\'))
+        $dst = Join-Path $UpdateStageDir ($mf.path.Replace('/', '\'))
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+    $stageManifest = Join-Path $UpdateStageDir 'resources\manifest.json'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stageManifest) | Out-Null
+    Copy-Item -LiteralPath $BundleManifest -Destination $stageManifest -Force
+    Compress-Archive -Path (Join-Path $UpdateStageDir '*') -DestinationPath $UpdateZip -CompressionLevel Optimal
+    Remove-LocalPath $UpdateStageDir
+    $updateHash = (Get-FileHash -Algorithm SHA256 -Path $UpdateZip).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText($UpdateSha, "$updateHash  $(Split-Path -Leaf $UpdateZip)`n", (New-Object Text.UTF8Encoding($false)))
+
     $zipBytes = (Get-Item $BundleZip).Length
+    $updateZipBytes = (Get-Item $UpdateZip).Length
+    Write-Ok ("更新包 {0}（{1:N2} MB）+ .sha256" -f $UpdateZip, ($updateZipBytes / 1MB))
     $exeMb = $(if (Test-Path $exePath) { (Get-Item $exePath).Length / 1MB } else { 0 })
     Write-Ok ("产物目录 {0}" -f $BundleDir)
     Write-Ok ("  exe {0:N1} MB / 前端 {1} 文件 {2:N1} MB / 证书 {3}" -f $exeMb, $web.Count, ($webBytes / 1MB),

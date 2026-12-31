@@ -3224,13 +3224,97 @@ public static class CloudSessionAgent
         AdminDownload(ctx, facts, "cloud-stream-facts.txt");
     }
 
+    static bool WaitStreamHealthy(int attempts)
+    {
+        for (int i = 0; i < attempts; i++)
+        {
+            try
+            {
+                string h = StreamCall("health", null);
+                if (!string.IsNullOrEmpty(h) && h.TrimStart().StartsWith("{")) return true;
+            }
+            catch (Exception) { }
+            System.Threading.Thread.Sleep(1000);
+        }
+        return false;
+    }
+
+    static bool RestartStreamService(out string detail)
+    {
+        string tool = Path.Combine(Root, "stream-setting.exe");
+        if (!File.Exists(tool)) { detail = "找不到 stream-setting.exe，未自动重启"; return false; }
+        int e1, e2; string o1, o2, r1, r2;
+        RunToolList(tool, new List<string>(new string[] { "--service", "stop" }), 45000, out e1, out o1, out r1);
+        RunToolList(tool, new List<string>(new string[] { "--service", "start" }), 45000, out e2, out o2, out r2);
+        bool started = e1 == 0 && e2 == 0;
+        bool healthy = started && WaitStreamHealthy(20);
+        detail = "stop=" + e1 + " start=" + e2 + " healthy=" + (healthy ? "true" : "false");
+        if (!healthy) detail += " stderr=" + (r1 + " " + r2).Trim();
+        return healthy;
+    }
+
+    static void ScheduleAgentRestart()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo();
+            psi.FileName = "cmd.exe";
+            psi.Arguments = "/c ping -n 3 127.0.0.1 >nul & schtasks /End /TN MCStreamAgent >nul 2>&1 & ping -n 2 127.0.0.1 >nul & schtasks /Run /TN MCStreamAgent >nul 2>&1";
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch (Exception) { }
+    }
+
     static void AdminUpdate(HttpListenerContext ctx, string verb)
     {
         var args = WithConfig(new List<string>(new string[] { "--update", verb, "--update-json" }));
+        if (verb == "apply")
+        {
+            string body = Body(ctx.Request);
+            string force = Field(body, "force").Trim().ToLowerInvariant();
+            bool forceSession = force == "1" || force == "true";
+            if (!string.IsNullOrEmpty(CurrentSession) && !forceSession)
+            {
+                Audit("update/apply", ctx, "rejected", "active session=" + CurrentSession);
+                Respond(ctx, 409, "{\"ok\":false,\"error\":" + JsonStr("当前有活动会话，更新默认拒绝；请先结束云游戏会话再重试") + "}");
+                return;
+            }
+        }
         int exit; string o, r;
         RunToolList(Path.Combine(Root, "stream-server.exe"), args, verb == "apply" ? 60000 : 20000, out exit, out o, out r);
-        if (verb == "apply") Audit("update/apply", ctx, exit == 0 ? "ok" : "failed", "exit=" + exit);
-        Respond(ctx, 200, ToolResultJson(exit == 0, exit, o, r, null));
+        if (verb != "apply")
+        {
+            Respond(ctx, 200, ToolResultJson(exit == 0, exit, o, r, null));
+            return;
+        }
+        if (exit != 0)
+        {
+            Audit("update/apply", ctx, "failed", "exit=" + exit);
+            Respond(ctx, 200, ToolResultJson(false, exit, o, r, null));
+            return;
+        }
+        string restartDetail;
+        bool healthy = RestartStreamService(out restartDetail);
+        if (!healthy)
+        {
+            int re; string ro, rr;
+            RunToolList(Path.Combine(Root, "stream-server.exe"),
+                new List<string>(new string[] { "--ops", "rollback", "--ops-json" }), 30000, out re, out ro, out rr);
+            string restart2;
+            bool healthy2 = RestartStreamService(out restart2);
+            Audit("update/apply", ctx, "rollback", restartDetail + "; rollback=" + re + "; " + restart2);
+            string msg = "更新已写入，但服务重启健康检查失败，已自动回滚（rollback exit=" + re + "，旧版恢复=" + (healthy2 ? "healthy" : "failed") + "）；" + restartDetail;
+            Respond(ctx, 200, "{\"ok\":false,\"exit\":" + (healthy2 ? 0 : 1) + ",\"error\":" + JsonStr(msg)
+                + ",\"stdout\":" + JsonStr(o) + ",\"stderr\":" + JsonStr(r + " / " + rr) + "}");
+            return;
+        }
+        ScheduleAgentRestart();
+        Audit("update/apply", ctx, "ok", "restarted; " + restartDetail);
+        Respond(ctx, 200, "{\"ok\":true,\"exit\":0,\"restarted\":true,\"agentRestartScheduled\":true,\"detail\":"
+            + JsonStr(restartDetail) + ",\"stdout\":" + JsonStr(o) + ",\"stderr\":" + JsonStr(r) + "}");
     }
 
     static void AdminBindingStatus(HttpListenerContext ctx)
