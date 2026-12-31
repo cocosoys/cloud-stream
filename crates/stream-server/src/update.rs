@@ -226,8 +226,9 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         .collect())
 }
 
-/// 更新包是 zip 时解到 `resources/state/upgrade/staging-<pid>`。只解受管路径，
-/// 拒绝 zip-slip；解完逐文件核对 manifest 里的 SHA-256（缺文件/多文件都报错）。
+/// 更新包是 zip 时解到运行根外的 `%ProgramData%\cloud-stream\update-staging\staging-<pid>-<seq>`
+/// （无法确定 ProgramData 时退回系统临时目录）。只解受管路径，拒绝 zip-slip；
+/// 解完逐文件核对 manifest 里的 SHA-256（缺文件/多文件都报错）。
 pub fn extract_update_zip(zip_path: &Path, root: &Path) -> Result<(PathBuf, PackageManifest), String> {
     let entries = read_zip_directory(zip_path)?;
     let manifest_entry = entries
@@ -255,7 +256,7 @@ pub fn extract_update_zip(zip_path: &Path, root: &Path) -> Result<(PathBuf, Pack
         }
     }
 
-    let staging_root = layout_upgrade_dir(root).join(format!("staging-{}", std::process::id()));
+    let staging_root = update_staging_dir(root);
     if staging_root.exists() {
         let _ = fs::remove_dir_all(&staging_root);
     }
@@ -319,8 +320,25 @@ pub fn extract_update_zip(zip_path: &Path, root: &Path) -> Result<(PathBuf, Pack
     Ok((staging_root, manifest))
 }
 
-fn layout_upgrade_dir(root: &Path) -> PathBuf {
-    root.join(crate::layout::UPGRADE_DIR)
+/// 暂存目录必须位于运行根之外：更新包覆盖程序文件时，暂存内容不能混进
+/// 受管根目录或被快照/清理逻辑误删。每次解压用独立序号，避免并发/同 PID 冲突。
+fn update_staging_dir(root: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("cloud-stream").join("update-staging"))
+        .unwrap_or_else(|| {
+            root.parent()
+                .map(|p| p.join("cloud-stream-update-staging"))
+                .unwrap_or_else(|| std::env::temp_dir().join("cloud-stream-update-staging"))
+        });
+    base.join(format!(
+        "staging-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -1317,7 +1335,7 @@ fn human_bytes(bytes: u64) -> String {
 ///
 /// 输出口径与 `--ops` / `--print-config` 一致：**stdout 只有结果**，解释走
 /// stderr。`--update-json` 时 stdout 是一个 JSON 对象。
-/// 解压到 `resources/state/upgrade/staging-<pid>` 的临时目录，命令结束即删除。
+/// 解压到运行根外的 `%ProgramData%\cloud-stream\update-staging\` 临时目录，命令结束即删除。
 struct StagingGuard(Option<PathBuf>);
 impl Drop for StagingGuard {
     fn drop(&mut self) {

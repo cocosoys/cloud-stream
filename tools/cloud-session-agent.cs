@@ -67,6 +67,27 @@ public static class CloudSessionAgent
     static string ConfigPath = "";
     static string LogFile = "";
 
+    // ===== 更新包上传 / 应用任务状态（落盘到 ProgramData，跨 agent 重启保留） =====
+    static object UpdJobLock = new object();
+    static volatile bool UpdJobRunning = false;
+    static string UpdJobState = "idle";
+    static string UpdJobMessage = "";
+    static string UpdJobVersion = "";
+    static string UpdJobError = "";
+    static long UpdJobBytes = 0;
+    static long UpdJobTotal = 0;
+    static int UpdJobPercent = 0;
+    static long UpdJobUpdatedAt = 0;
+    // 上传包放 ProgramData，不放运行根：清空/卸载云机也不影响、不会混进受管快照。
+    static string UpdateDataDir()
+    {
+        string pd = Environment.GetEnvironmentVariable("ProgramData");
+        if (!string.IsNullOrEmpty(pd)) return Path.Combine(pd, "cloud-stream");
+        return Path.Combine(Path.GetDirectoryName(Root.TrimEnd('\\')), "cloud-stream");
+    }
+    static string UpdateStatusPath { get { return Path.Combine(UpdateDataDir(), "update-status.json"); } }
+    static string UpdateUploadDir { get { return Path.Combine(UpdateDataDir(), "uploads"); } }
+
     // ===== 客户端包更新进度（内存态，随进程重启清零） =====
     // 更新分三段：下载（可能几十秒到几十分钟）→ 校验/解包 → 换目录。只有第一段有百分比。
     static object UpdateLock = new object();
@@ -607,6 +628,8 @@ public static class CloudSessionAgent
         }
         Say("cloud-session-agent listening on " + Port + " (config=" + (ConfigPath.Length == 0 ? "-" : ConfigPath)
             + ", report=" + McUrl() + ", mode=" + (frontMode ? "HTTP/HTTPS on same port -> 127.0.0.1:" + AgentInternalPort : "http-only") + ")");
+        // 上一次更新把 agent 自己重启后，由新进程补完最后的健康确认与状态落盘。
+        try { CompletePendingUpdate(); } catch (Exception ex) { Say("complete pending update failed: " + ex.Message); }
 
         // 进度推送线程：更新期间 5s 一推，空闲时低频推（同时从响应里刷新间隔配置）
         Thread progressThread = new Thread(delegate() { ProgressLoop(); });
@@ -2903,6 +2926,8 @@ public static class CloudSessionAgent
             if (path == "/admin/api/diagnose/download" && method == "GET") { AdminDiagnoseDownload(ctx); return; }
             if (path == "/admin/api/update/check" && method == "GET") { AdminUpdate(ctx, "check"); return; }
             if (path == "/admin/api/update/apply" && method == "POST") { AdminUpdate(ctx, "apply"); return; }
+            if (path == "/admin/api/update/upload" && method == "POST") { AdminUpdateUpload(ctx); return; }
+            if (path == "/admin/api/update/status" && method == "GET") { AdminUpdateStatus(ctx); return; }
             if (path == "/admin/api/binding" && method == "GET") { AdminBindingStatus(ctx); return; }
             if (path == "/admin/api/binding/unbind" && method == "POST") { AdminUnbind(ctx); return; }
             if (path == "/admin/api/audit" && method == "GET") { AdminAudit(ctx); return; }
@@ -3317,6 +3342,190 @@ public static class CloudSessionAgent
             + JsonStr(restartDetail) + ",\"stdout\":" + JsonStr(o) + ",\"stderr\":" + JsonStr(r) + "}");
     }
 
+    static string BuildUpdateStatusJsonLocked()
+    {
+        return "{\"ok\":true,\"state\":" + JsonStr(UpdJobState) + ",\"message\":" + JsonStr(UpdJobMessage)
+            + ",\"version\":" + JsonStr(UpdJobVersion) + ",\"error\":" + JsonStr(UpdJobError)
+            + ",\"bytes\":" + UpdJobBytes + ",\"total\":" + UpdJobTotal + ",\"percent\":" + UpdJobPercent
+            + ",\"updated_at\":" + UpdJobUpdatedAt + "}";
+    }
+
+    static void SaveUpdateStatus(string state, string message, string version, string error, long bytes, long total)
+    {
+        string json;
+        lock (UpdJobLock)
+        {
+            UpdJobState = state;
+            if (message != null) UpdJobMessage = message;
+            if (version != null) UpdJobVersion = version;
+            UpdJobError = error ?? "";
+            UpdJobBytes = bytes;
+            UpdJobTotal = total;
+            UpdJobPercent = total > 0 ? (int)Math.Min(100, Math.Max(0, bytes * 100 / total)) : 0;
+            UpdJobUpdatedAt = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+            json = BuildUpdateStatusJsonLocked();
+            try
+            {
+                string dir = UpdateDataDir();
+                Directory.CreateDirectory(dir);
+                string tmp = UpdateStatusPath + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(UpdateStatusPath)) File.Delete(UpdateStatusPath);
+                File.Move(tmp, UpdateStatusPath);
+            }
+            catch (Exception) { }
+        }
+    }
+
+    static void AdminUpdateStatus(HttpListenerContext ctx)
+    {
+        string raw = "";
+        lock (UpdJobLock)
+        {
+            if (UpdJobRunning || UpdJobUpdatedAt > 0)
+            {
+                raw = BuildUpdateStatusJsonLocked();
+            }
+            else
+            {
+                try { if (File.Exists(UpdateStatusPath)) raw = File.ReadAllText(UpdateStatusPath, Encoding.UTF8); }
+                catch (Exception) { }
+                if (string.IsNullOrEmpty(raw))
+                    raw = "{\"ok\":true,\"state\":\"idle\",\"message\":\"\",\"version\":\"\",\"error\":\"\",\"bytes\":0,\"total\":0,\"percent\":0,\"updated_at\":0}";
+            }
+        }
+        Respond(ctx, 200, raw);
+    }
+
+    static void CompletePendingUpdate()
+    {
+        string raw = "";
+        try { if (File.Exists(UpdateStatusPath)) raw = File.ReadAllText(UpdateStatusPath, Encoding.UTF8); }
+        catch (Exception) { return; }
+        if (string.IsNullOrEmpty(raw)) return;
+        string state = Field(raw, "state");
+        if (state != "restarting" && state != "healthcheck") return;
+        string ver = Field(raw, "version");
+        bool healthy = WaitStreamHealthy(20);
+        if (healthy)
+        {
+            SaveUpdateStatus("done", "更新完成：stream-server 与维护代理已恢复健康", ver, "", 0, 0);
+            Audit("update/done", null, "ok", "agent restarted; version=" + ver);
+        }
+        else
+        {
+            SaveUpdateStatus("failed", "维护代理重启后 stream-server 健康检查失败", ver, "stream-server health failed after restart", 0, 0);
+            Audit("update/done", null, "failed", "stream-server health failed after restart");
+        }
+    }
+
+    static void RunUpdateJob(string uploadPath)
+    {
+        string version = "";
+        string err = "";
+        int exit; string o = ""; string r = "";
+        try
+        {
+            SaveUpdateStatus("verifying", "校验更新包与版本", "", "", 0, 0);
+            RunToolList(Path.Combine(Root, "stream-server.exe"),
+                WithConfig(new List<string>(new string[] { "--update", "check", "--update-from", uploadPath, "--update-json" })),
+                30000, out exit, out o, out r);
+            if (exit == 5)
+                throw new Exception("更新包不比当前版本新，已拒绝（当前版本已是最新或包版本更低）");
+            if (exit != 0)
+                throw new Exception("更新包校验失败（exit=" + exit + "）：" + ((r + "\n" + o).Trim()));
+            version = Field(o, "version");
+
+            SaveUpdateStatus("extracting", "解压到运行根外暂存目录并核对 SHA-256", version, "", 0, 0);
+            RunToolList(Path.Combine(Root, "stream-server.exe"),
+                WithConfig(new List<string>(new string[] { "--update", "apply", "--update-from", uploadPath, "--update-json" })),
+                120000, out exit, out o, out r);
+            if (exit != 0)
+            {
+                string detail = Field(o, "error");
+                if (detail.Length == 0) detail = Field(o, "msg");
+                throw new Exception("应用更新失败（exit=" + exit + "）：" + (detail.Length > 0 ? detail : (r + "\n" + o).Trim()));
+            }
+
+            SaveUpdateStatus("applying", "程序文件已覆盖，准备重启服务", version, "", 0, 0);
+            SaveUpdateStatus("restarting", "重启 stream-server 并等待健康检查", version, "", 0, 0);
+            string restartDetail;
+            bool healthy = RestartStreamService(out restartDetail);
+            if (!healthy)
+            {
+                int re; string ro, rr;
+                RunToolList(Path.Combine(Root, "stream-server.exe"),
+                    WithConfig(new List<string>(new string[] { "--ops", "rollback", "--ops-json" })), 30000, out re, out ro, out rr);
+                string restart2;
+                bool healthy2 = RestartStreamService(out restart2);
+                Audit("update/apply", null, "rollback", restartDetail + "; rollback=" + re + "; " + restart2);
+                throw new Exception("更新后健康检查失败，已自动回滚（rollback exit=" + re + "，旧版恢复=" + (healthy2 ? "healthy" : "failed") + "）；" + restartDetail);
+            }
+            SaveUpdateStatus("healthcheck", "stream-server 已恢复，等待维护代理重启完成", version, "", 0, 0);
+            Audit("update/apply", null, "ok", "restarted; " + restartDetail);
+            ScheduleAgentRestart();
+        }
+        catch (Exception ex)
+        {
+            err = ex.Message;
+            SaveUpdateStatus("failed", err, version, err, 0, 0);
+            Audit("update/apply", null, "failed", err);
+        }
+        finally
+        {
+            lock (UpdJobLock) { UpdJobRunning = false; }
+            try { if (File.Exists(uploadPath)) File.Delete(uploadPath); } catch (Exception) { }
+        }
+    }
+
+    static void AdminUpdateUpload(HttpListenerContext ctx)
+    {
+        lock (UpdJobLock)
+        {
+            if (UpdJobRunning)
+            {
+                Respond(ctx, 409, "{\"ok\":false,\"error\":\"已有更新任务在执行，请等待完成\"}");
+                return;
+            }
+        }
+        string force = (ctx.Request.QueryString["force"] ?? "").Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(CurrentSession) && force != "1" && force != "true")
+        {
+            Respond(ctx, 409, "{\"ok\":false,\"error\":\"当前有活动会话，更新默认拒绝；请先结束云游戏会话，或显式带 force=1 确认强制更新\"}");
+            return;
+        }
+        long total = ctx.Request.ContentLength64;
+        if (total <= 0) { Respond(ctx, 400, "{\"ok\":false,\"error\":\"缺少 Content-Length 或上传文件为空\"}"); return; }
+        if (total > 512L * 1024 * 1024) { Respond(ctx, 413, "{\"ok\":false,\"error\":\"更新包不能超过 512 MB\"}"); return; }
+        string uploadPath = Path.Combine(UpdateUploadDir, "cloud-stream-update-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip");
+        lock (UpdJobLock)
+        {
+            if (UpdJobRunning) { Respond(ctx, 409, "{\"ok\":false,\"error\":\"已有更新任务在执行\"}"); return; }
+            UpdJobRunning = true;
+        }
+        SaveUpdateStatus("uploading", "正在接收更新包", "", "", 0, total);
+        try
+        {
+            ReceiveUploadToFile(ctx.Request, uploadPath, total, delegate(long done, long tot, long speed)
+            {
+                SaveUpdateStatus("uploading", "正在接收更新包", "", "", done, tot);
+            });
+        }
+        catch (Exception ex)
+        {
+            lock (UpdJobLock) { UpdJobRunning = false; }
+            try { if (File.Exists(uploadPath)) File.Delete(uploadPath); } catch (Exception) { }
+            SaveUpdateStatus("failed", "接收更新包失败：" + ex.Message, "", ex.Message, 0, 0);
+            Respond(ctx, 400, "{\"ok\":false,\"error\":" + JsonStr("接收更新包失败：" + ex.Message) + "}");
+            return;
+        }
+        Audit("update/upload", ctx, "ok", "bytes=" + total);
+        SaveUpdateStatus("verifying", "上传完成，开始校验更新包", "", "", total, total);
+        ThreadPool.QueueUserWorkItem(delegate { RunUpdateJob(uploadPath); });
+        Respond(ctx, 202, "{\"ok\":true,\"accepted\":true,\"state\":\"verifying\",\"bytes\":" + total
+            + ",\"total\":" + total + ",\"statusUrl\":\"/admin/api/update/status\"}");
+    }
+
     static void AdminBindingStatus(HttpListenerContext ctx)
     {
         string raw = "";
@@ -3619,7 +3828,7 @@ select,input{padding:7px;border:1px solid #d1d5db;border-radius:6px} pre{backgro
 <section class=""card""><h2>概览</h2><div class=""row""><button onclick=""loadOverview()"">刷新</button><button onclick=""act('service','start')"">启动 stream-server</button><button class=""gray"" onclick=""act('service','stop')"">停止 stream-server</button><button class=""gray"" onclick=""act('service','restart')"">重启 stream-server</button><button class=""warn"" onclick=""unbind()"">解绑</button><button class=""warn"" onclick=""clearEnv()"">清理运行环境</button></div><pre id=""overview""></pre></section>
 <section class=""card""><h2>配置（stream-config.toml）</h2><div class=""row""><button onclick=""loadConfig()"">读取配置(JSON)</button></div><pre id=""cfgview""></pre><p class=""muted"">修改：每行 key=value（留空值表示删除该行）；保存后需重启服务生效。</p><textarea id=""cfgedit"" placeholder=""fps=30&#10;game_instance=default""></textarea><div class=""row""><button onclick=""saveConfig()"">保存配置</button></div><pre id=""cfgres""></pre></section>
 <section class=""card""><h2>日志</h2><div class=""row""><select id=""logn""></select><button onclick=""loadLog()"">查看尾部</button><button onclick=""downloadLog()"">下载</button></div><pre id=""logtext""></pre></section>
-<section class=""card""><h2>诊断 / 更新 / 审计</h2><div class=""row""><button onclick=""diagnose()"">生成诊断</button><button class=""gray"" onclick=""updateCheck()"">检查更新</button><button class=""warn"" onclick=""updateApply()"">应用更新</button><button class=""gray"" onclick=""loadAudit()"">查看审计</button></div><pre id=""diagtext""></pre></section>
+<section class=""card""><h2>诊断 / 更新 / 审计</h2><div class=""row""><button onclick=""diagnose()"">生成诊断</button><button class=""gray"" onclick=""updateCheck()"">检查更新</button><button class=""warn"" onclick=""updateApply()"">应用更新</button><input id=""upf"" type=""file"" accept="".zip""><button class=""warn"" onclick=""updateUpload()"">上传更新包</button><button class=""gray"" onclick=""loadAudit()"">查看审计</button></div><pre id=""diagtext""></pre></section>
 </main>
 <script>
 function $(id){return document.getElementById(id)}
@@ -3638,6 +3847,8 @@ function downloadLog(){var n=$('logn').value;if(n)window.open('/admin/api/logs/d
 function diagnose(){show('diagtext','诊断中…');req('POST','/admin/api/diagnose').then(function(o){show('diagtext',o.text||o)}).catch(function(e){show('diagtext','失败：'+e.message)})}
 function updateCheck(){show('diagtext','检查中…');req('GET','/admin/api/update/check').then(function(o){show('diagtext',o)}).catch(function(e){show('diagtext','失败：'+e.message)})}
 function updateApply(){if(!confirm('确认应用更新？服务会重启。'))return;show('diagtext','应用中…');req('POST','/admin/api/update/apply').then(function(o){show('diagtext',o)}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function pollUpdate(){req('GET','/admin/api/update/status').then(function(o){show('diagtext',o);if(o.state!=='done'&&o.state!=='failed'&&o.state!=='idle')setTimeout(pollUpdate,1500)}).catch(function(e){setTimeout(pollUpdate,2000)})}
+function updateUpload(){var f=$('upf').files[0];if(!f){show('diagtext','请先选择 cloud-stream-update-*.zip');return}if(!confirm('确认上传并应用更新？服务会重启。'))return;var xhr=new XMLHttpRequest();xhr.open('POST','/admin/api/update/upload');var h=hdr();for(var k in h)xhr.setRequestHeader(k,h[k]);xhr.upload.onprogress=function(e){if(e.lengthComputable)show('diagtext','上传中 '+Math.round(e.loaded*100/e.total)+'%')};xhr.onload=function(){var j=null;try{j=JSON.parse(xhr.responseText)}catch(e){}if(xhr.status>=400){show('diagtext','失败：'+((j&&j.error)||xhr.responseText))}else{show('diagtext',j||xhr.responseText);setTimeout(pollUpdate,500)}};xhr.onerror=function(){show('diagtext','上传失败：网络错误')};xhr.send(f)}
 function loadAudit(){req('GET','/admin/api/audit').then(function(o){show('diagtext',o.text||'')}).catch(function(e){show('diagtext','失败：'+e.message)})}
 function unbind(){if(!confirm('确认解绑这台云机？解绑后维护面与串流入口会重新开放。'))return;req('POST','/admin/api/binding/unbind',JSON.stringify({confirm:'UNBIND'})).then(function(o){show('diagtext',o);loadOverview()}).catch(function(e){show('diagtext','失败：'+e.message)})}
 function clearEnv(){if(!confirm('确认清理运行环境（会话存档、非当前实例、runtime/session）？客户端与 Java 资源保留。'))return;req('POST','/admin/api/env/clear',JSON.stringify({confirm:'CLEAR'})).then(function(o){show('diagtext',o);loadOverview()}).catch(function(e){show('diagtext','失败：'+e.message)})}

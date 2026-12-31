@@ -55,7 +55,7 @@ resources/manifest.json
 ```
 
 `resources/manifest.json` 带 `files` 清单（每个受管文件的路径、大小、SHA-256），
-更新器解压到 `resources/state/upgrade/staging-<pid>` 后逐文件校验；拒绝 zip-slip、
+更新器解压到运行根之外的 `%ProgramData%\cloud-stream\update-staging\` 后逐文件校验；拒绝 zip-slip、
 拒绝未声明或非受管路径。配置（`resources/config/**`）、`resources/state/**`、
 `resources/logs/**`、`resources/game/**`、`resources/diagnostics/**` 即使出现在
 zip 里也不会被解压或覆盖。同目录存在 `<zip>.sha256` 时还会先校验整包哈希。
@@ -96,6 +96,20 @@ stream-config.toml   config.toml   auth-token.txt   cert.pem   cert.key
 写着 `fps = 60`，更新之后仍然是 15。
 
 确实要覆盖（比如证书轮换）用 `--update-overwrite-config`。
+
+### 3.3 维护页 / agent 异步更新
+
+agent 网页维护中心提供以下接口（均走原有鉴权）：
+
+- `POST /admin/api/update/upload`：请求体为 zip 二进制流（固定 `Content-Length`），
+  流式写入 `%ProgramData%\cloud-stream\uploads\`，返回 `202` 后后台执行
+  `check → apply → 重启 stream-server → 健康检查 → 重启 agent`。活动会话期间
+  默认返回 `409`，需先结束会话或显式带 `?force=1`。
+- `GET /admin/api/update/status`：返回当前状态
+  `uploading → verifying → extracting → applying → restarting → healthcheck → done/failed`，
+  带 `bytes/total/percent/version/error/updated_at`。状态落盘到
+  `%ProgramData%\cloud-stream\update-status.json`，agent 重启后由新进程补完健康确认。
+- `GET /admin/api/update/check` 与 `POST /admin/api/update/apply` 保留原同步用法。
 
 ---
 
