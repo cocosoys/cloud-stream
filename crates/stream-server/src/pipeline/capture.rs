@@ -556,7 +556,18 @@ fn run(shared: Arc<Shared>, display: u32) {
                     continue;
                 }
                 let mut buf = shared.lock().spare.take().unwrap_or_default();
-                buf.resize(need, 0);
+                if buf.len() != need {
+                    // #7：不要用 resize(need, 0) —— 刚回收的 spare 经常比 need 小，
+                    // resize 会先把整块扩出来的内存清零，紧接着 copy_from_slice 又全部覆盖。
+                    // 这里只保留容量并设置长度，随后的 copy_from_slice 会写满每一个字节。
+                    buf.clear();
+                    buf.reserve(need);
+                    debug_assert!(buf.capacity() >= need);
+                    // SAFETY: 下一行 copy_from_slice 会完整初始化前 need 个字节（u8 无 drop）。
+                    unsafe {
+                        buf.set_len(need);
+                    }
+                }
                 buf.copy_from_slice(&data[..need]);
                 // End the capturer borrow before touching the mailbox again.
                 drop(frame);
@@ -800,7 +811,18 @@ fn run_scrap(shared: Arc<Shared>, display: u32) {
                     continue;
                 }
                 let mut buf = shared.lock().spare.take().unwrap_or_default();
-                buf.resize(need, 0);
+                if buf.len() != need {
+                    // #7：不要用 resize(need, 0) —— 刚回收的 spare 经常比 need 小，
+                    // resize 会先把整块扩出来的内存清零，紧接着 copy_from_slice 又全部覆盖。
+                    // 这里只保留容量并设置长度，随后的 copy_from_slice 会写满每一个字节。
+                    buf.clear();
+                    buf.reserve(need);
+                    debug_assert!(buf.capacity() >= need);
+                    // SAFETY: 下一行 copy_from_slice 会完整初始化前 need 个字节（u8 无 drop）。
+                    unsafe {
+                        buf.set_len(need);
+                    }
+                }
                 buf.copy_from_slice(&data[..need]);
                 // End the capturer borrow before touching the mailbox again.
                 drop(frame);

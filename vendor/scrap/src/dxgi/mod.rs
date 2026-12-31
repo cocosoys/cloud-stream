@@ -57,6 +57,11 @@ pub struct Capturer {
     duplication: ComPtr<IDXGIOutputDuplication>,
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
+    /// 复用的 staging 纹理（#6）：以前每帧 CreateTexture2D 一张 1920×1080 的读回纹理，
+    /// 分配/释放的驱动开销稳定落在帧时间里。尺寸/格式不变就一直复用同一张。
+    staging: ComPtr<ID3D11Texture2D>,
+    /// 当前 staging 纹理的 (宽, 高, DXGI_FORMAT)，变化时才重建。
+    staging_key: Option<(u32, u32, u32)>,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
     height: usize,
@@ -167,14 +172,23 @@ impl Capturer {
             }
         }
         let rotate = Self::create_rotations(device.0, context.0, &display);
+        let fastlane = desc.DesktopImageInSystemMemory == TRUE
+            && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hbb_common::log::info!(
+            "DXGI frame path: desktopImageInSystemMemory={} modeFormat={} fastlane={}",
+            desc.DesktopImageInSystemMemory == TRUE,
+            desc.ModeDesc.Format,
+            fastlane
+        );
 
         Ok(Capturer {
             device,
             context,
             duplication: ComPtr(duplication),
-            fastlane: desc.DesktopImageInSystemMemory == TRUE
-                && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
+            fastlane,
             surface: ComPtr(ptr::null_mut()),
+            staging: ComPtr(ptr::null_mut()),
+            staging_key: None,
             texture: ComPtr(ptr::null_mut()),
             width: display.width() as usize,
             height: display.height() as usize,
@@ -459,7 +473,7 @@ impl Capturer {
             wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
             self.frame_state = FrameState::Mapped;
         } else {
-            self.surface = ComPtr(self.ohgodwhat(frame.0)?);
+            self.ohgodwhat(frame.0)?;
             wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
             self.frame_state = FrameState::Mapped;
         }
@@ -467,7 +481,7 @@ impl Capturer {
     }
 
     // copy from GPU memory to system memory
-    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<*mut IDXGISurface> {
+    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<()> {
         let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
         (*frame).QueryInterface(
             &IID_ID3D11Texture2D,
@@ -485,29 +499,40 @@ impl Capturer {
             (*source).GetDesc(&mut texture_desc);
         }
 
-        texture_desc.Usage = D3D11_USAGE_STAGING;
-        texture_desc.BindFlags = 0;
-        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        texture_desc.MiscFlags = 0;
-
-        let mut readable = ptr::null_mut();
-        wrap_hresult((*self.device.0).CreateTexture2D(
-            &mut texture_desc,
-            ptr::null(),
-            &mut readable,
-        ))?;
-        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-        let readable = ComPtr(readable);
-
-        let mut surface = ptr::null_mut();
-        (*readable.0).QueryInterface(
-            &IID_IDXGISurface,
-            &mut surface as *mut *mut _ as *mut *mut _,
+        let key = (
+            texture_desc.Width,
+            texture_desc.Height,
+            texture_desc.Format,
         );
+        if self.staging.is_null() || self.staging_key != Some(key) {
+            let mut staging_desc = texture_desc;
+            staging_desc.Usage = D3D11_USAGE_STAGING;
+            staging_desc.BindFlags = 0;
+            staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            staging_desc.MiscFlags = 0;
 
-        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
+            let mut readable = ptr::null_mut();
+            wrap_hresult((*self.device.0).CreateTexture2D(
+                &mut staging_desc,
+                ptr::null(),
+                &mut readable,
+            ))?;
+            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+            let readable = ComPtr(readable);
 
-        Ok(surface)
+            let mut surface = ptr::null_mut();
+            wrap_hresult((*readable.0).QueryInterface(
+                &IID_IDXGISurface,
+                &mut surface as *mut *mut _ as *mut *mut _,
+            ))?;
+
+            self.staging = readable;
+            self.surface = ComPtr(surface);
+            self.staging_key = Some(key);
+        }
+
+        (*self.context.0).CopyResource(self.staging.0 as *mut _, source as *mut _);
+        Ok(())
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
