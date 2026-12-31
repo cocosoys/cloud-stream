@@ -113,14 +113,15 @@ impl EncoderApi for VpxEncoder {
                 // stale/artifacting picture and can only recover via a keyframe). The cost
                 // is lower per-frame quality under CBR, which a LAN bitrate budget absorbs.
                 c.rc_dropframe_thresh = 0;
-                // #53: dedicated cloud-game streamer — the stock `codec_thread_num`
-                // heuristic (RustDesk) intentionally *starves* the encoder to 1
-                // thread under load (it assumes a shared desktop). Here the encoder
-                // should own the machine: size libvpx threads from the vCPU count
-                // (capped at 4; VP8 row/token-partition parallelism tops out around
-                // there) so 1080p@60fps software encoding can actually keep up.
-                c.g_threads =
-                    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4) as _;
+                // #95 / #8: 默认 2 线程（4 逻辑核=2 物理核×2 HT 的机器上，4 线程会和
+                // 采集/管线抢核；是否 4 更好留给 bench-capture 的 A/B 验证，这里用
+                // CLOUD_STREAM_VPX_THREADS 覆盖，默认 2 是更稳的折中）。
+                let threads = std::env::var("CLOUD_STREAM_VPX_THREADS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| (1..=8).contains(n))
+                    .unwrap_or(2);
+                c.g_threads = threads as _;
                 // #95: lookahead off, for both codecs. VP8's default is already
                 // 0 (`vp8/vp8_cx_iface.c:1346`), but VP9's is **25**
                 // (`vp9/vp9_cx_iface.c:2197`) — libvpx ships VP9 in "good
