@@ -32,3 +32,64 @@ pub mod xvfb;
 
 pub use host::node_name;
 pub use sysinfo::{HostSample, Sampler};
+
+/// 机器档位（#5）：ERP 绑定时据此写入开箱默认视频档位。
+///
+/// - `"vm"`：只有虚拟显卡（VMware/VirtualBox/QXL/微软基本显示）或看不到任何适配器；
+///   软件 VP8 + 30fps，避免在虚拟显示上开 VP9 60fps 把 CPU 吃满。
+/// - `"gpu"`：看到了非虚拟显示适配器（实体机或 GPU 云主机）；给 60fps + VP9 档位。
+///
+/// 只用于绑定时的默认值，管理员之后在 ERP 里保存的 profile 永远覆盖它。
+pub fn machine_class() -> &'static str {
+    let report = hwenc::probe();
+    if report.adapters.is_empty() {
+        return "vm";
+    }
+    if report.adapters.iter().all(|a| is_virtual_adapter_name(&a.name)) {
+        "vm"
+    } else {
+        "gpu"
+    }
+}
+
+/// 适配器名是否属于常见的虚拟显示驱动（比较宽松：名字里带这些关键字就算虚拟）。
+pub fn is_virtual_adapter_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "vmware",
+        "virtualbox",
+        "virtual",
+        "qxl",
+        "hyper-v",
+        "basic display",
+        "basic render",
+        "cirrus",
+        "bochs",
+        "red hat",
+        "parsec",
+        "spacedesk",
+        "idd",
+    ]
+    .iter()
+    .any(|kw| n.contains(kw))
+}
+
+#[cfg(test)]
+mod machine_class_tests {
+    use super::is_virtual_adapter_name;
+
+    #[test]
+    fn virtual_adapters_are_recognised() {
+        assert!(is_virtual_adapter_name("VMware SVGA 3D"));
+        assert!(is_virtual_adapter_name("Microsoft Basic Display Adapter"));
+        assert!(is_virtual_adapter_name("Red Hat QXL controller"));
+        assert!(is_virtual_adapter_name("VirtualBox Graphics Adapter"));
+    }
+
+    #[test]
+    fn real_adapters_are_not_virtual() {
+        assert!(!is_virtual_adapter_name("NVIDIA GeForce RTX 3060"));
+        assert!(!is_virtual_adapter_name("AMD Radeon RX 6800"));
+        assert!(!is_virtual_adapter_name("Intel(R) UHD Graphics 630"));
+    }
+}

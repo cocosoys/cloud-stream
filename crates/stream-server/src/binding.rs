@@ -578,6 +578,7 @@ fn notify_server(
             "token": token,
             "name": name_out,
             "machine": machine,
+            "machineClass": crate::platform::machine_class(),
             "since": since,
             "client": "cloud-stream",
             "version": env!("CARGO_PKG_VERSION"),
