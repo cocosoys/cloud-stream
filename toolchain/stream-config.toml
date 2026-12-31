@@ -38,19 +38,18 @@ dist = 'resources/web/selkies-web'
 # ---------- 画面 ----------
 width = 1920
 height = 1080
-# fps: 编码是 CPU 干的。核显/虚拟机宿主上 15–30 更稳，实体机 60。
-# 模板写 60 是"实体机默认"；虚拟显卡（VMware SVGA、Hyper-V 基本显示适配器）
-# 实际用 30 —— 这是<b>站点差异</b>，不是模板错了。换机器时按硬件改这一行，
-# 不要指望模板里的数字正好适合你这台。
-fps = 60
+# fps: 编码是 CPU 干的。虚拟显卡（VMware SVGA、Hyper-V 基本显示适配器）
+# 默认 30 更稳；实体机 / 有 GPU 的机器可按硬件调到 60（#5 ERP 会按机器类型给档位）。
+fps = 30
 # bitrate: 单位 kbps。1080p60 用 2500–4000；1080p30 用 2000–3000。
 bitrate = 2500
 # repeat_every: 静止画面每 N 拍重发一帧。1 = 保持完整节奏。
 repeat_every = 1
 # keyframe_secs: 周期关键帧间隔。调小会让码率被关键帧吃掉（一个 IDR 100–200 KB）。
 keyframe_secs = 10
-# video_codec: vp9 画质好但 CPU 高；vp8 省 CPU，弱机上更稳。
-video_codec = 'vp9'
+# video_codec: vp9 画质好但 CPU 高；vp8 省 CPU，虚拟机/弱机默认 vp8（#3），
+# 实体机或有硬编的机器可改回 vp9。
+video_codec = 'vp8'
 # display: 采集哪块屏（DXGI 序号，0 = 主屏）。
 display = 0
 

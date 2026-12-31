@@ -221,8 +221,8 @@ impl EncoderApi for VpxEncoder {
                     Higher numbers (7 or 8) will be lower quality but more manageable for lower latency
                     use cases and also for lower CPU power devices such as mobile.
                     */
-                    // #95: 7 stays the default; `cpu_used` only exists so an A/B
-                    // can move it without another build.
+                    // #95: VP9 默认 cpu_used=7（与下方 VP8 的默认 12 不同，别再被旧注释里的
+                    // “7 是 VP8 默认”误导）；`cpu_used` 只用于 A/B，不配置时保持 7。
                     let cpu_used = config.tuning.cpu_used.unwrap_or(7);
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, cpu_used,));
                     // set row level multi-threading
@@ -273,6 +273,8 @@ impl EncoderApi for VpxEncoder {
                 } else if config.codec == VpxVideoCodecId::VP8 {
                     // https://github.com/webmproject/libvpx/blob/972149cafeb71d6f08df89e91a0130d6a38c4b15/vpx/vp8cx.h#L172
                     // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
+                    // VP8 默认 cpu_used=12（VP9 分支为 7）；两者共用 tuning.cpu_used，
+                    // 只有显式配置时才会走同一个覆盖值。
                     let cpu_used = config.tuning.cpu_used.unwrap_or(12);
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, cpu_used,));
                     // #92: in CQ mode the quantizer is the whole point, so state
