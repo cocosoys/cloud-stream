@@ -180,13 +180,38 @@ pub fn unpack_to(
 
     // 空目录也要在：`--run` 会往 logs\ 里写，而它建目录用的是 create_dir_all，
     // 所以这不算硬要求 —— 但"装完没有 logs 目录"会让人以为装坏了。
-    let _ = std::fs::create_dir_all(staging.join("logs"));
+    let _ = std::fs::create_dir_all(staging.join("resources").join("logs"));
 
     merge_into_place(&staging, dest)?;
+    ensure_layout_dirs(dest);
     Ok(Unpacked {
         files: total,
         bytes,
     })
+}
+
+/// 目录布局里的空目录也要在：`--run` 不一定先建所有目录，而"装完缺 resources\
+/// game\minecraft\java" 会让人以为装坏了。
+pub(crate) fn ensure_layout_dirs(dest: &Path) {
+    const DIRS: &[&str] = &[
+        "resources",
+        "resources/config",
+        "resources/web",
+        "resources/web/selkies-web",
+        "resources/agent",
+        "resources/game",
+        "resources/game/minecraft",
+        "resources/game/minecraft/clients",
+        "resources/game/minecraft/instances",
+        "resources/game/minecraft/runtime",
+        "resources/game/minecraft/java",
+        "resources/state",
+        "resources/logs",
+        "resources/diagnostics",
+    ];
+    for rel in DIRS {
+        let _ = std::fs::create_dir_all(join_rel(dest, rel));
+    }
 }
 
 fn staging_path(dest: &Path) -> PathBuf {

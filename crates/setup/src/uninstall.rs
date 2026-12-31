@@ -1013,7 +1013,7 @@ fn wait_no_server(dir: &Path, seconds: u32) -> bool {
 ///
 /// 服务启动时把默认录音设备换成虚拟声卡，而且**被结束的时候从来不会被问一句**
 /// —— 所以原值是这个卸载流程唯一能还回去的地方。原值记在
-/// `logs\mic-default.json`，那个文件马上要跟着目录一起消失。
+/// `resources\logs\mic-default.json`，那个文件马上要跟着目录一起消失。
 fn restore_mic(dir: &Path, report: &Report) {
     let exe = dir.join("stream-server.exe");
     if !exe.exists() {
@@ -1061,9 +1061,9 @@ fn restore_mic(dir: &Path, report: &Report) {
 /// 目录和记录文件都要没了，把记录复制到 `%TEMP%` —— 那是"原本是哪台设备"
 /// 的最后一个证据。
 fn keep_mic_record(dir: &Path, report: &Report) {
-    let src = dir.join("logs").join("mic-default.json");
+    let src = dir.join("resources").join("logs").join("mic-default.json");
     if !src.exists() {
-        report.note("      没有 logs\\mic-default.json，可能从来没被接管过");
+        report.note("      没有 resources\\logs\\mic-default.json，可能从来没被接管过");
         return;
     }
     let dst = std::env::temp_dir().join("cloud-stream-mic-default.json");
@@ -1161,7 +1161,7 @@ fn save_identity(dir: &Path, report: &Report) {
     }
     if !sys::exe_has_marker(&exe, "ops snapshot failed") {
         report.note("  [skip] 这个 exe 早于 --ops，身份没法备份");
-        report.note("         （该保的是 stream-config.toml / config.toml / cert.pem / cert.key）");
+        report.note("         （该保的是 resources\\config 下的 stream-config.toml / cert.pem / key.pem）");
         return;
     }
     let Some(backup) = appdata_backup() else {
@@ -1178,7 +1178,7 @@ fn save_identity(dir: &Path, report: &Report) {
             "--ops-label",
             "preuninstall",
             "--ops-paths",
-            r"stream-config.toml;config.toml;cert.pem;cert.key;logs\mic-default.json",
+            r"resources\config\stream-config.toml;resources\config\cert.pem;resources\config\key.pem;resources\logs\mic-default.json",
         ],
         dir,
         60,

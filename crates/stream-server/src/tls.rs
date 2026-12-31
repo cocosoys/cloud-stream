@@ -4,10 +4,10 @@
 //! 新机器装完就拿着上一台机器的身份去握手，WebGame 侧无论怎么配信任库都对不上。
 //!
 //! 这里在 `--run` 启动前做两件事：
-//! 1. 证书/私钥不存在时，生成一套本机唯一的 ECDSA P-256 自签证书；
+//! 1. 证书/私钥不存在时，在 `resources\config\` 生成一套本机唯一的 ECDSA P-256 自签证书；
 //! 2. 已有证书的 SAN 不包含本次上报 IP，或证书已经过期时，重新生成。
 //!
-//! 私钥只落在本机 `key.pem`，随启动上报发给 WebGame 的只有公钥证书和 DER SHA-256
+//! 私钥只落在本机 `resources\config\key.pem`，随启动上报发给 WebGame 的只有公钥证书和 DER SHA-256
 //! 指纹。WebGame 按设备保存这个指纹并只信任这张证书，不再要求管理员往全局 JKS
 //! 里导证书。
 
@@ -88,6 +88,8 @@ pub fn ensure_cert(
         .self_signed(&key_pair)
         .map_err(|e| format!("签发本机证书失败：{e}"))?;
 
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("建目录 {} 失败：{e}", dir.display()))?;
     std::fs::write(&cert_path, cert.pem())
         .map_err(|e| format!("写 {} 失败：{e}", cert_path.display()))?;
     std::fs::write(&key_path, key_pair.serialize_pem())

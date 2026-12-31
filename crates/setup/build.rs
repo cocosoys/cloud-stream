@@ -237,8 +237,8 @@ fn collect(root: &Path) -> Vec<(String, Vec<u8>)> {
             if name.eq_ignore_ascii_case("stream-setting.exe") {
                 continue;
             }
-            // 日志不打包：那是上一台机器的现场，带到新机器上只会误导。
-            if name.starts_with("logs/") {
+            // 日志和运行期状态不打包：那是上一台机器的现场，带到新机器上只会误导。
+            if name.starts_with("resources/logs/") || name.starts_with("resources/state/") {
                 continue;
             }
             match std::fs::read(&path) {

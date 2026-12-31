@@ -50,6 +50,7 @@ pub mod dispatch;
 pub mod game;
 pub mod http;
 pub mod kiosk;
+pub mod layout;
 pub mod ops;
 pub mod pipeline;
 pub mod platform;

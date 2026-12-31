@@ -53,29 +53,25 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// 备份目录，相对运行根。跟着目录走，所以"整包搬走"仍然带着历史。
-pub const BACKUP_SUBDIR: &str = "state/backups";
+pub const BACKUP_SUBDIR: &str = crate::layout::BACKUP_DIR;
 
 /// 备份目录的绝对路径。
-///
-/// 不走 `root.join(BACKUP_SUBDIR)`：那样在 Windows 上拼出来的显示形态是
-/// `D:\stream\state/backups`（两种分隔符混用），能跑但每次打印到屏幕上都像
-/// 出了什么错。路径最终是要给人看的。
 pub fn default_backup_dir(root: &Path) -> PathBuf {
-    root.join("state").join("backups")
+    crate::layout::at(root, BACKUP_SUBDIR)
 }
 
-/// 快照不进入的顶层目录名。
+/// 快照不进入的目录（相对运行根的 `/` 分隔前缀）。
 ///
-/// `logs`：日志是"过去发生过什么"的记录，回滚它不会让机器回到过去。
-/// `state`：快照自己就住在这里，递归进去等于自己拷自己。
-const SKIP_DIRS: &[&str] = &["logs", "state"];
+/// `resources/logs`：日志是"过去发生过什么"的记录，回滚它不会让机器回到过去。
+/// `resources/state`：快照自己就住在这里，递归进去等于自己拷自己。
+const SKIP_DIRS: &[&str] = &[crate::layout::LOGS_DIR, crate::layout::STATE_DIR];
 
 /// 调用方显式点名要哪些路径时，只保留这一条排除。
 ///
-/// `state/` 永远不能进快照（里面装的就是快照自己），但 `logs/` 必须放开：
-/// 默认排除它是为全量快照省事，而卸载恰恰只要 `logs\mic-default.json` ——
+/// `resources/state` 永远不能进快照（里面装的就是快照自己），但日志必须放开：
+/// 默认排除它是为全量快照省事，而卸载恰恰只要 `resources/logs/mic-default.json` ——
 /// 默认录音设备原值就在那儿，不备这一份，"卸载后再装回来"就丢了机器状态。
-const EXPLICIT_SKIP: &[&str] = &["state"];
+const EXPLICIT_SKIP: &[&str] = &[crate::layout::STATE_DIR];
 
 /// 恢复时让路用的后缀。
 pub const STASH_SUFFIX: &str = ".rollback-old";
@@ -285,9 +281,9 @@ pub(crate) fn hash_file(path: &Path) -> Result<(u64, String), String> {
 
 /// 收集运行根下需要纳入快照的文件（相对路径，已排序）。
 ///
-/// `skip` 是顶层要跳过的目录名。默认全量快照传 [`SKIP_DIRS`]；调用方显式
-/// 点名要哪些路径时传 `["state"]` —— 那一条永远不能放开，否则快照会把备份
-/// 目录自己拷进备份目录。
+/// `skip` 是相对运行根的目录前缀（`/` 分隔），例如 `resources/state`。
+/// 默认全量快照传 [`SKIP_DIRS`]；调用方显式点名要哪些路径时传 [`EXPLICIT_SKIP`]
+/// —— 那一条永远不能放开，否则快照会把备份目录自己拷进备份目录。
 fn collect(root: &Path) -> Result<Vec<PathBuf>, String> {
     collect_skipping(root, SKIP_DIRS)
 }
@@ -321,7 +317,8 @@ pub(crate) fn collect_skipping(root: &Path, skip: &[&str]) -> Result<Vec<PathBuf
                 Err(_) => continue,
             };
             if meta.is_dir() {
-                if depth == 0 && skip.iter().any(|d| name_str.eq_ignore_ascii_case(d)) {
+                let rel_str = child_rel.to_string_lossy().replace('\\', "/");
+                if skip.iter().any(|d| rel_str.eq_ignore_ascii_case(d)) {
                     continue;
                 }
                 walk(&path, &child_rel, out, depth + 1, skip)?;
@@ -392,8 +389,7 @@ pub fn snapshot_paths(
     // 这一条 —— 见 [`EXPLICIT_SKIP`]。
     let explicit = include.map(|list| !list.is_empty()).unwrap_or(false);
     let mut files = if explicit {
-        collect_skipping(root, EXPLICIT_SKIP)?
-    } else {
+        collect_skipping(root, EXPLICIT_SKIP)?    } else {
         collect(root)?
     };
     if let Some(only) = include {

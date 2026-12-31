@@ -9,7 +9,7 @@
 # 这里；改这里的值不需要动脚本，改完重启计划任务 MCStreamSrv 生效。
 #
 # 想知道"现在到底生效了什么"，跑：
-#     stream-server.exe --config stream-config.toml --print-config
+#     stream-server.exe --config resources\config\stream-config.toml --print-config
 # 它打出来的是**当前生效值**，不是默认值，可以直接存回来当模板。
 # 加 `json` 得到同样的内容，给程序读。
 #
@@ -31,9 +31,9 @@ app = 'webrtc'
 # 全新环境第一次打开就能出画面；webrtc 的 NACK/PLI/FEC 更好，但要求
 # 40000–40049 的 UDP 入站已在防火墙里放行。面板上随时能切。
 mode = 'websockets'
-# dist: 前端目录（相对 exe 所在目录或绝对路径）。仓库里这份由
-# res/runtime-pkg/selkies-web.zip 铺开，详见 docs/runtime-assets.md。
-dist = 'selkies-web'
+# dist: 前端目录（相对 exe 所在目录或绝对路径）。安装布局固定为
+# resources\web\selkies-web。
+dist = 'resources/web/selkies-web'
 
 # ---------- 画面 ----------
 width = 1920
@@ -97,10 +97,7 @@ webrtc_udp_port_max = 40049
 # auto = 有没有令牌决定 allow-all / role-based。
 policy = 'auto'
 # 访问口令。不写这一行（或写成空串）= 同网段谁都能开，/api/* 不鉴权。
-#
-# 2026-11 之前它只能放在 exe 旁边的 auth-token.txt（由 set-password.cmd 写）。
-# 现在的唯一位置就是这里；那个 txt 还认，但优先级低于本文件 —— 老机器升级
-# 上来不用重设，而一旦用工具箱设过就以这里为准。
+# 唯一位置就是这里；旧 auth-token.txt 不再读取，所有环境按新布局重新安装。
 #
 # 明文存放：这份文件别提交到公开仓库。改完要重启任务才生效。
 # 工具箱（stream-setting.exe）的配置表单里有一格，那里改更不容易写错。
@@ -116,15 +113,14 @@ auth_grants = []
 no_hdr = true
 
 # ---------- 日志 ----------
-# 相对 exe 目录或绝对路径；目录不存在时服务自己建。
-log = 'logs\stream-server.log'
+# 相对 exe 目录或绝对路径；目录不存在时服务自己建。安装布局固定为 resources\logs。
+log = 'resources/logs/stream-server.log'
 
 # ---------- TLS ----------
 # 受控端自己的 HTTPS 证书（端点就是上面的 port）。不写 = 明文 http，
-# 浏览器会因混合内容/不安全来源拒掉 WebSocket。站点证书路径跟着目录走：
-# 相对路径按 exe 所在目录解析，不要写成构建机的绝对路径。
-tls_cert = 'cert.pem'
-tls_key = 'key.pem'
+# 浏览器会因混合内容/不安全来源拒掉 WebSocket。安装布局固定为 resources\config：
+tls_cert = 'resources/config/cert.pem'
+tls_key = 'resources/config/key.pem'
 # 也可以写绝对路径：tls_cert = 'D:\certs\cert.pem'
 
 # ---------- 向 WebGame 上报（可选） ----------
@@ -145,14 +141,15 @@ mc_report_ip = ''
 # ---------- 游戏托管 ----------
 # game = true 才启用 /api/control/game/*（WebGame 插件就是靠这几个接口起停 JVM）。
 # game_instance 对应 <game_root>\instances\<实例名>.json，与插件 cloud-clients.yml 里的实例名一致。
+# Java 运行时统一放在 <game_root>\java\jdk-<主版本>\。
 #
 # game_instance **故意不在模板里**：实例名是站点资产的命名（"哪个客户端给这台机用"），
 # 模板写死一个实验室名字，会让新机器去读一个不存在的实例文件，然后在 ERP 里表现成
 # "点了启动没反应"。留空的代价是 `--selfcheck` 直接 FAIL 并指出该谁补，比静默跑错好。
 game = true
 # game_instance = 'mc-1.12.2'
-# 相对路径按 exe 所在目录解析；空串 = exe 旁边的 games\。
-game_root = 'games'
+# 相对路径按 exe 所在目录解析；安装布局固定为 resources/game/minecraft。
+game_root = 'resources/game/minecraft'
 # 客户端连 MC 的端口。空/不写 = 与上面的 Web 端口一致（同端口部署）。
 # HTTP-Over-MC 这类"Web 端口被插件占着"的平台要单列，否则客户端会去连 Web 端口
 # （1.6.4 实测表现：日志里一直 Connecting to <host>, 25580，永远进不去）。

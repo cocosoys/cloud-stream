@@ -87,9 +87,10 @@ if (-not $Root) {
 }
 $Root = $Root.TrimEnd('\')
 
-$WebDir = Join-Path $Root 'selkies-web'
+$WebDir = Join-Path $Root 'resources\web\selkies-web'
 $WebZip = Join-Path $DeployDir 'selkies-web.zip'
-$LogDir = Join-Path $Root 'logs'
+$LogDir = Join-Path $Root 'resources\logs'
+$ConfigDir = Join-Path $Root 'resources\config'
 
 # #17: the virtual-gamepad client DLL. It is optional: without it the server
 # runs and simply has no gamepad, so a missing upload is a note, never a failure.
@@ -153,32 +154,11 @@ function Get-Sha([string]$Path) { (Get-FileHash -Path $Path -Algorithm MD5).Hash
     it guarantees the old tree cannot linger as a second copy nobody rotates.
 #>
 function Repair-LegacyLayout {
-    $parent = Split-Path -Parent $Root
-    if ($parent -and $parent -ne $Root) {
-        if (-not (Test-Path $WebDir)) {
-            $legacyWeb = Join-Path $parent 'selkies-web'
-            if (Test-Path $legacyWeb) {
-                Move-Item -LiteralPath $legacyWeb -Destination $WebDir
-                Say "OK  migrated legacy web root $legacyWeb -> $WebDir"
-            }
-        }
-        foreach ($name in @('cert.pem', 'key.pem')) {
-            $legacy = Join-Path $parent $name
-            $live = Join-Path $Root $name
-            if ((Test-Path $legacy) -and -not (Test-Path $live)) {
-                Copy-Item -LiteralPath $legacy -Destination $live -Force
-                Say "OK  copied $name into the runtime root"
-            }
-        }
-    }
-
-    # Certificates uploaded by deploy.ps1 are only installed when the machine
-    # has none: a certificate carries this host's IP in its SAN, so overwriting
-    # one that was issued here with the build machine's copy would trade a
-    # working HTTPS endpoint for a browser warning.
+    # 新布局不做旧安装迁移：证书只安装到 resources\config，且仅当被控机缺失时。
+    if (-not (Test-Path $ConfigDir)) { New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null }
     foreach ($name in @('cert.pem', 'key.pem')) {
         $staged = Join-Path $DeployDir $name
-        $live = Join-Path $Root $name
+        $live = Join-Path $ConfigDir $name
         if (-not (Test-Path $staged)) { continue }
         if (-not (Test-Path $live)) {
             Copy-Item -LiteralPath $staged -Destination $live -Force
@@ -285,7 +265,7 @@ function Start-Server {
 Say 'STEP preflight'
 # Create rather than require: a fresh machine gets the bundle unzipped into the
 # directory and deploy.ps1 uploads into deploy\ first. Both are idempotent.
-foreach ($dir in @($Root, $LogDir, $DeployDir)) {
+foreach ($dir in @($Root, $LogDir, (Join-Path $Root 'resources\web'), $DeployDir)) {
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
 }
 Say "OK  root $Root"

@@ -1126,6 +1126,7 @@ pub async fn handle_control<S>(
     pipelines: &crate::pipeline::PipelineRegistry,
     cfg: &Config,
     game: Option<&std::sync::Arc<crate::game::GameHost>>,
+    auth: crate::http::RequestAuth,
 ) -> std::io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -1171,7 +1172,7 @@ where
     // 所以这三个端点必须在"还没有口令"的未绑定状态下也能用 —— 它们就是那把钥匙
     // 的入口。已绑定时请求要过 `binding::gate`，与其它控制端点是同一道门。
     if action.starts_with("binding/") {
-        return handle_binding(stream, action, body, cfg).await;
+        return handle_binding(stream, action, body, cfg, auth).await;
     }
     // 运维面：配置读写与二进制升级。
     //
@@ -1626,6 +1627,7 @@ async fn handle_binding<S>(
     action: &str,
     body: &[u8],
     cfg: &Config,
+    auth: crate::http::RequestAuth,
 ) -> std::io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -1661,6 +1663,18 @@ where
                     }),
                 )
                 .await;
+            }
+            // 门禁：有效令牌存在（已绑定，或配置显式写了 auth_token/auth_grants）
+            // 时必须出示正确令牌。唯一保留的匿名通道是“已绑定且请求的是同一台
+            // 服务器”的幂等补同步——首次绑定回调失败时 WebGame 还没拿到口令，
+            // 只能靠管理员重新点绑定触发重发。已绑定但请求另一台服务器会落到
+            // 下面的 `bind()` 并返回 409，不可能匿名改绑。
+            if auth.gate_present && !auth.token_ok {
+                let bound = crate::binding::is_bound();
+                let same_server = bound && crate::binding::is_bound_to(server);
+                if !same_server && !bound {
+                    return binding_unauthorized(stream, action).await;
+                }
             }
             let name = parsed
                 .as_ref()
@@ -1698,22 +1712,27 @@ where
                 }
             }
         }
-        "binding/unbind" => match crate::binding::unbind(cfg) {
-            Ok(binding) => json_reply(
-                stream,
-                200,
-                "OK",
-                json!({ "ok": true, "action": action, "binding": binding.public() }),
-            )
-            .await,
-            Err(err) => json_reply(
-                stream,
-                500,
-                "Internal Server Error",
-                json!({ "ok": false, "action": action, "error": err }),
-            )
-            .await,
-        },
+        "binding/unbind" => {
+            if auth.gate_present && !auth.token_ok {
+                return binding_unauthorized(stream, action).await;
+            }
+            match crate::binding::unbind(cfg) {
+                Ok(binding) => json_reply(
+                    stream,
+                    200,
+                    "OK",
+                    json!({ "ok": true, "action": action, "binding": binding.public() }),
+                )
+                .await,
+                Err(err) => json_reply(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    json!({ "ok": false, "action": action, "error": err }),
+                )
+                .await,
+            }
+        }
         other => {
             json_reply(
                 stream,
@@ -1729,6 +1748,29 @@ where
             .await
         }
     }
+}
+
+/// 绑定动作的 401：格式与 `server.rs` 的门禁 401 一致，带 Selkies realm。
+async fn binding_unauthorized<S>(stream: &mut S, action: &str) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let body = json!({
+        "ok": false,
+        "action": action,
+        "error": "binding action requires a valid token or X-Cloud-Key",
+    })
+    .to_string();
+    let challenge = format!("Bearer realm=\"{}\"", crate::security::token::REALM);
+    crate::http::write_http_with(
+        stream,
+        401,
+        "Unauthorized",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        &[("WWW-Authenticate", challenge.as_str())],
+    )
+    .await
 }
 
 async fn json_reply<S>(
@@ -2301,6 +2343,7 @@ mod tests {
             &crate::pipeline::PipelineRegistry::default(),
             &cfg(),
             None,
+            crate::http::RequestAuth::default(),
         )
         .await
         .expect("a Vec is an infallible writer");

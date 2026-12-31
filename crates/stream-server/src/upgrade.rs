@@ -5,7 +5,7 @@
 //! 接口，比没有升级接口糟得多。
 //!
 //! 所以换成三步，每一步都可以中断而**不损坏现役二进制**：
-//! 1. `stage`：下到 `state\upgrade\stream-server.exe`，按调用方给的 sha256 校验，
+//! 1. `stage`：下到 `resources\state\upgrade\stream-server.exe`，按调用方给的 sha256 校验，
 //!    写 `pending.json`。校验不过就不留文件。这一步不影响在跑的服务。
 //! 2. 重启（任务计划 / ERP / 人手），进程退出，文件锁释放。
 //! 3. 下次启动最早期 [`apply_pending`]：把**现役** exe 改名成 `*.old`（改名对运行
@@ -28,10 +28,10 @@ use sha2::{Digest, Sha256};
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// `<root>\state\upgrade`。没有 root（裸跑、没有安装布局）就没有升级通路 ——
+/// `<root>\resources\state\upgrade`。没有 root（裸跑、没有安装布局）就没有升级通路 ——
 /// 说清楚，而不是写到一个猜出来的目录里。
 pub fn dir() -> Option<PathBuf> {
-    crate::run::root().map(|root| root.join("state").join("upgrade"))
+    crate::run::root().map(|root| crate::layout::at(&root, crate::layout::UPGRADE_DIR))
 }
 
 fn staged_path(dir: &Path) -> PathBuf {

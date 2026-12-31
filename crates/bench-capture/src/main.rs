@@ -14,8 +14,8 @@
 // 「参数变了」和「机器状态变了」混在一起, 而这两件事必须分开。
 use scrap::codec::{Encoder, EncoderCfg};
 use scrap::{
-    Capturer, Display, EncodeInput, EncodeYuvFormat, TraitCapturer, VpxEncoderConfig, VpxNoOutput,
-    VpxTuning, VpxVideoCodecId,
+    Capturer, Display, EncodeInput, EncodeYuvFormat, TraitCapturer, TraitPixelBuffer,
+    VpxEncoderConfig, VpxNoOutput, VpxTuning, VpxVideoCodecId,
 };
 use std::error::Error;
 use std::ffi::c_uint;
@@ -101,9 +101,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut positional: Vec<String> = Vec::new();
     let mut codec = VpxVideoCodecId::VP8;
     let mut tune_spec = String::new();
+    let mut poll = false;
+    let mut want_gdi = false;
+    let mut pipe_mode = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            // 抓屏微基准：timeout=0 轮询，只计「确实拿到新帧」的调用耗时（= 等待 0 + 拷贝/Map 的真实成本）
+            "--poll" => poll = true,
+            "--gdi" => want_gdi = true,
+            // 生产同构：抓屏线程（连续抓 + 交帧）与编码线程（convert + encode）分离、单槽邮箱
+            "--pipe" => pipe_mode = true,
             "--codec" => {
                 let v = args.next().unwrap_or_default();
                 codec = match v.to_ascii_lowercase().as_str() {
@@ -124,6 +132,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let target_fps: u32 = positional.next().and_then(|s| s.parse().ok()).unwrap_or(30);
     let spf = Duration::from_secs_f64(1.0 / target_fps as f64);
     let tuning = parse_tuning(&tune_spec);
+
+    if pipe_mode {
+        return run_pipe(seconds, target_fps, codec, tuning);
+    }
 
     // ---- 枚举显示器, 取第一台(0e 单屏) ----
     let displays = Display::all()?;
@@ -146,6 +158,47 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut capturer = Capturer::new(display)?;
     let gdi = capturer.is_gdi();
     println!("[bench] capturer created, gdi={}", gdi);
+
+    if want_gdi {
+        let now_gdi = capturer.set_gdi();
+        println!("[bench] set_gdi -> {}", now_gdi);
+    }
+
+    if poll {
+        // 抓屏微基准：短超时轮询，把「等下一帧」和「拷贝一帧」拆开。
+        let mut new_frames: u64 = 0;
+        let mut would_block: u64 = 0;
+        let mut cap = Timing::new();
+        let start = Instant::now();
+        while start.elapsed().as_secs() < seconds {
+            let t = Instant::now();
+            match capturer.frame(Duration::from_millis(0)) {
+                Ok(f) => {
+                    cap.add(t.elapsed().as_secs_f64() * 1000.0);
+                    if f.valid() {
+                        new_frames += 1;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    would_block += 1;
+                    std::thread::yield_now();
+                }
+                Err(e) => {
+                    println!("[bench] poll error: {e}");
+                    break;
+                }
+            }
+        }
+        let wall = start.elapsed().as_secs_f64();
+        println!("=== bench-capture poll summary ===");
+        println!("  wall_s          : {:.3}", wall);
+        println!("  gdi             : {}", capturer.is_gdi());
+        println!("  new_frames      : {}", new_frames);
+        println!("  present_fps     : {:.2}", new_frames as f64 / wall);
+        println!("  would_block     : {}", would_block);
+        Timing::row("capture(new)", new_frames as usize, &cap);
+        return Ok(());
+    }
 
     let cfg = EncoderCfg::VPX(VpxEncoderConfig {
         width: width as c_uint,
@@ -350,5 +403,165 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("  last_error          : {}", err);
     }
 
+    Ok(())
+}
+
+struct SendCap(Capturer);
+unsafe impl Send for SendCap {}
+
+/// `--pipe`：与 stream-server 同构的最小模型 —— CaptureWorker 线程（连续抓屏、拷进自有缓冲、
+/// 单槽交给编码侧、等编码侧取走后再抓下一张）＋ 编码线程（convert + encode）。
+/// 用来回答：把 `capture` 与 `encode` 拆到两个线程后，这台机器能达到多少 fps。
+fn run_pipe(
+    seconds: u64,
+    target_fps: u32,
+    codec: VpxVideoCodecId,
+    tuning: VpxTuning,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    use std::sync::Arc;
+
+    let displays = Display::all()?;
+    let display = displays.into_iter().next().unwrap();
+    let width = display.width();
+    let height = display.height();
+    let capturer = Capturer::new(display)?;
+    println!(
+        "[pipe] display {}x{} gdi={} codec={:?} target_fps={}",
+        width,
+        height,
+        capturer.is_gdi(),
+        codec,
+        target_fps
+    );
+
+    let cfg = EncoderCfg::VPX(VpxEncoderConfig {
+        width: width as c_uint,
+        height: height as c_uint,
+        quality: 1.0,
+        codec,
+        keyframe_interval: None,
+        rc: scrap::VpxRateControl::Cbr,
+        cq_level: 0,
+        tuning,
+    });
+    let mut encoder = Encoder::new(cfg, false)?;
+    println!("[pipe] effective: {}", encoder.effective_config());
+    let yuvfmt = encoder.yuvfmt();
+
+    let (tx_frame, rx_frame) = sync_channel::<Vec<u8>>(1);
+    let (tx_back, rx_back) = sync_channel::<Vec<u8>>(4);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_cap = stop.clone();
+    let need = width * height * 4;
+    let spf = Duration::from_secs_f64(1.0 / target_fps as f64);
+
+    let cap_src = SendCap(capturer);
+    let cap_handle = std::thread::spawn(move || {
+        let mut cap_src = cap_src;
+        let mut n_ok: u64 = 0;
+        let mut n_wb: u64 = 0;
+        let mut n_err: u64 = 0;
+        let mut cap = Timing::new();
+        let start = Instant::now();
+        while start.elapsed().as_secs() < seconds {
+            let t0 = Instant::now();
+            match cap_src.0.frame(spf) {
+                Ok(frame) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if let scrap::Frame::PixelBuffer(pb) = &frame {
+                        if pb.data().len() >= need {
+                            let mut buf = rx_back.try_recv().unwrap_or_default();
+                            buf.resize(need, 0);
+                            buf.copy_from_slice(&pb.data()[..need]);
+                            n_ok += 1;
+                            cap.add(ms);
+                            if tx_frame.send(buf).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    n_wb += 1;
+                }
+                Err(e) => {
+                    n_err += 1;
+                    println!("[pipe] capture err: {e}");
+                    break;
+                }
+            }
+        }
+        stop_cap.store(true, Ordering::Relaxed);
+        (n_ok, n_wb, n_err, cap)
+    });
+
+    let start = Instant::now();
+    let mut yuv: Vec<u8> = Vec::new();
+    let mut mid: Vec<u8> = Vec::new();
+    let mut conv = Timing::new();
+    let mut enc = Timing::new();
+    let mut n_enc: u64 = 0;
+    let mut n_no_out: u64 = 0;
+    let mut out_bytes: u64 = 0;
+    loop {
+        match rx_frame.recv_timeout(Duration::from_millis(100)) {
+            Ok(buf) => {
+                let t1 = Instant::now();
+                let pb = scrap::PixelBuffer::with_BGRA(&buf, width, height);
+                let fr = scrap::Frame::PixelBuffer(pb);
+                match fr.to(yuvfmt.clone(), &mut yuv, &mut mid) {
+                    Ok(input) => {
+                        conv.add(t1.elapsed().as_secs_f64() * 1000.0);
+                        let t2 = Instant::now();
+                        let ms = start.elapsed().as_millis() as i64;
+                        match encoder.encode_to_message(input, ms) {
+                            Ok(vf) => {
+                                n_enc += 1;
+                                let (b, _k) = frame_stats(&vf);
+                                out_bytes += b as u64;
+                                enc.add(t2.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            Err(e) if e.is::<VpxNoOutput>() => {
+                                n_no_out += 1;
+                                enc.add(t2.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            Err(e) => {
+                                println!("[pipe] encode err: {e}");
+                                enc.add(t2.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!("[pipe] convert err: {e}");
+                    }
+                }
+                let _ = tx_back.try_send(buf);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let wall = start.elapsed().as_secs_f64();
+    let (n_cap, n_wb, n_err, cap) = cap_handle.join().unwrap_or((0, 0, 0, Timing::new()));
+    println!("=== bench-capture pipe summary ===");
+    println!("  wall_s          : {:.3}", wall);
+    println!("  display         : {}x{}", width, height);
+    println!("  target_fps      : {}", target_fps);
+    println!("  captured        : {}", n_cap);
+    println!("  would_block     : {}", n_wb);
+    println!("  cap_err         : {}", n_err);
+    println!("  encoded         : {}", n_enc);
+    println!("  encode_no_output: {}", n_no_out);
+    println!("  fps(encoded)    : {:.2}", n_enc as f64 / wall);
+    println!("  kbps            : {}", (out_bytes as f64 * 8.0 / wall / 1000.0) as u64);
+    Timing::row("capture(new)", n_cap as usize, &cap);
+    Timing::row("convert(new)", n_enc as usize, &conv);
+    Timing::row("encode(new)", n_enc as usize, &enc);
     Ok(())
 }

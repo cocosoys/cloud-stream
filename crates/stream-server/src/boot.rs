@@ -29,7 +29,7 @@
 //!
 //! GUI 子系统下 `stderr` 指向 `NUL`，默认 panic hook 的输出就此蒸发 —— 现象是
 //! "服务跑一会儿就没了，日志里什么都没有"。所以 hook 自己写一份
-//! `logs\crash.log`，同时保留原来的 stderr 输出（有控制台时照样看得见）。
+//! `resources\logs\crash.log`，同时保留原来的 stderr 输出（有控制台时照样看得见）。
 
 /// 进程启动时就做、且必须**早于任何输出**的准备工作。
 ///
@@ -124,20 +124,20 @@ fn fix_stdio() {}
 
 /// panic 落盘。
 ///
-/// 除了写 `logs\crash.log`，还保留原 hook 的输出（有控制台时人照样看得见）。
+/// 除了写 `resources\logs\crash.log`，还保留原 hook 的输出（有控制台时人照样看得见）。
 /// 文件写不进去也继续：panic 的现场信息已经丢了一半，不能再因为写日志失败而
 /// 掩盖原始位置。
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(root) = crate::run::root() {
-            let dir = root.join("logs");
+            let dir = crate::layout::at(&root, crate::layout::LOGS_DIR);
             let _ = std::fs::create_dir_all(&dir);
             use std::io::Write;
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(dir.join("crash.log"))
+                .open(crate::layout::at(&dir, crate::layout::CRASH_LOG))
             {
                 // 时间戳复用看门狗那一份，两边的行首格式一致才便于对照。
                 let _ = writeln!(file, "=== {} ===", crate::run::stamp_for_log());

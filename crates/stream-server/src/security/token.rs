@@ -13,6 +13,7 @@
 //! | `Cookie: selkies_token=<t>` | `installSessionCookie` | 浏览器自己发的请求（iframe、下载、WS 握手） |
 //! | `?token=<t>` | `withSessionToken` | 页面首次打开、被导航到的 URL |
 //! | `Sec-WebSocket-Protocol: selkies.token.<b64url>` | `sessionTokenProtocols` | 信令握手，避免令牌进 URL |
+//! | `X-Cloud-Key: <t>` | WebGame / 云机 agent | 服务端到服务端调用沿用的共享密钥头 |
 //!
 //! # 为什么 401 要带 `WWW-Authenticate: Bearer realm="Selkies"`
 //!
@@ -204,6 +205,13 @@ fn presented(headers: &[httparse::Header<'_>], path: &str) -> Vec<String> {
     if let Some(v) = header(headers, "authorization").and_then(bearer_value) {
         out.push(v);
     }
+    // WebGame / agent 的服务端调用一直用 `X-Cloud-Key` 携带同一枚共享密钥。
+    // 以前 WebGame 会同时补一条 `Authorization`，所以这里不读也没暴露；绑定
+    // 面收紧后把这条载体纳入统一校验，避免 agent / 运维脚本只带 X-Cloud-Key
+    // 时被误判成匿名请求。
+    if let Some(v) = header(headers, "x-cloud-key").map(str::trim).filter(|v| !v.is_empty()) {
+        out.push(v.to_owned());
+    }
     if let Some(t) = query_param(path, "token") {
         out.push(t);
     }
@@ -383,6 +391,25 @@ mod tests {
         // Basic is not this door.
         assert!(g
             .check_request(&hdrs(&[("Authorization", "Basic czNjcmV0")]), "/")
+            .is_none());
+    }
+
+    /// #15：WebGame / agent 的共享密钥头 `X-Cloud-Key` 与 Bearer 等价。
+    #[test]
+    fn x_cloud_key_header_is_accepted() {
+        let g = gate("s3cret");
+        assert!(g
+            .check_request(&hdrs(&[("X-Cloud-Key", "s3cret")]), "/")
+            .is_some());
+        assert!(g
+            .check_request(&hdrs(&[("x-cloud-key", "s3cret")]), "/")
+            .is_some());
+        assert!(g
+            .check_request(&hdrs(&[("X-Cloud-Key", "wrong")]), "/")
+            .is_none());
+        // 空白值不能当成有效凭据。
+        assert!(g
+            .check_request(&hdrs(&[("X-Cloud-Key", "  ")]), "/")
             .is_none());
     }
 

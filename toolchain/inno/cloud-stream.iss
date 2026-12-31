@@ -158,8 +158,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; payload 就是运行根本身：2018 个文件，里面没有 stream-setting.exe（构建时刻意
 ; 排除，否则会出现"exe 里嵌着包含自己的包"）。控制台那一份在下一行补进来。
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "stream-config.toml"
-Source: "{#PayloadDir}\stream-config.toml"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "resources\config\stream-config.toml"
+Source: "{#PayloadDir}\resources\config\stream-config.toml"; DestDir: "{app}\resources\config"; Flags: ignoreversion onlyifdoesntexist
 Source: "{#ConsoleExePath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
@@ -178,6 +178,10 @@ Type: files; Name: "{app}\cloud-setup.exe"
 ; 文件一删它就成了一条点了没反应的死快捷方式。{group} = {autoprograms}\cloud-stream
 ; （见 DefaultGroupName），旧 .iss 就是这么写的。
 Type: files; Name: "{group}\{#AppName} 控制台.lnk"
+; #16 起 stream-setting 工具箱被 agent 网页维护控制台（同端口 HTTP/HTTPS 的 /admin）取代：
+; 旧版创建的开始菜单/桌面快捷方式升级后必须收走，避免继续把用户带回旧 GUI。
+Type: files; Name: "{group}\{#AppName} 工具箱.lnk"
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"
 
 ; 2026-11 起这两个脚本没了，各自被一个命令取代（同一个理由：升级只覆盖新清单，
 ; 旧文件会一直留着）：
@@ -191,18 +195,32 @@ Type: files; Name: "{app}\collect-launch-facts.cmd"
 
 [Dirs]
 ; 提权安装有个副作用：写进 {app} 的文件默认属主是管理员，普通用户改不了。
-; 而 stream-config.toml 是文档里明确说"直接编辑它"的东西，logs 也要能写。
-; 不显式授权，用户会撞上"拒绝访问"并且不知道为什么。
+; 配置在 resources\config，日志/状态在 resources\logs 与 resources\state，都要能写。
+; 显式列出运行期目录，避免空目录不随 [Files] 创建。
 Name: "{app}"; Permissions: users-modify
-Name: "{app}\logs"; Permissions: users-modify
+Name: "{app}\resources"; Permissions: users-modify
+Name: "{app}\resources\config"; Permissions: users-modify
+Name: "{app}\resources\logs"; Permissions: users-modify
+Name: "{app}\resources\state"; Permissions: users-modify
+Name: "{app}\resources\state\backups"; Permissions: users-modify
+Name: "{app}\resources\state\upgrade"; Permissions: users-modify
+Name: "{app}\resources\state\scripts"; Permissions: users-modify
+Name: "{app}\resources\diagnostics"; Permissions: users-modify
+Name: "{app}\resources\game"; Permissions: users-modify
+Name: "{app}\resources\game\minecraft"; Permissions: users-modify
+Name: "{app}\resources\game\minecraft\clients"; Permissions: users-modify
+Name: "{app}\resources\game\minecraft\instances"; Permissions: users-modify
+Name: "{app}\resources\game\minecraft\runtime"; Permissions: users-modify
+Name: "{app}\resources\game\minecraft\java"; Permissions: users-modify
 
 [Icons]
-Name: "{group}\{#AppName} 工具箱"; Filename: "{app}\{#ConsoleExe}"
+; #16：维护入口统一为 cloud-session-agent 的网页控制台（/admin），
+; 安装器不再暴露 stream-setting.exe 快捷方式，也不再安装后自动弹旧工具箱。
+; stream-setting.exe 仅保留在运行根供卸载与内部 --service 命令调用。
 Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ConsoleExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#ConsoleExe}"; Description: "打开 {#AppName} 工具箱"; Flags: postinstall nowait skipifsilent
+; 安装完成后不自动打开旧工具箱；管理员从 ERP「网页维护」或 agent /admin 进入。
 
 ; 这里**没有 [UninstallRun]**：卸载那五步改由下面的 CurUninstallStepChanged
 ; 逐条调用（见 [Code]）。写在 .iss 里而不是一个外部命令行，是为了让每条都能
@@ -210,10 +228,14 @@ Filename: "{app}\{#ConsoleExe}"; Description: "打开 {#AppName} 工具箱"; Fla
 ; 而"回收系统集成"本来就是五件不相干的事。
 
 [UninstallDelete]
-; 运行时生成的东西不在安装清单里，Inno 卸载时不会碰它们。不列出来的话，
-; 用户卸完会看到一个只剩 logs\*.log 的目录 —— 实机验过一次就是这样。
-; 配置文件（stream-config.toml）在安装清单里，会跟着删，不用写在这里。
-Type: filesandordirs; Name: "{app}\logs"
+; 运行时生成的东西不在安装清单里，Inno 卸载时不会碰它们。
+; 新版布局下运行期内容全部在 resources 的子目录中，卸载时整体清掉。
+Type: filesandordirs; Name: "{app}\resources\logs"
+Type: filesandordirs; Name: "{app}\resources\state"
+Type: filesandordirs; Name: "{app}\resources\diagnostics"
+Type: filesandordirs; Name: "{app}\resources\game"
+Type: filesandordirs; Name: "{app}\resources\web"
+Type: filesandordirs; Name: "{app}\resources\agent"
 ; 安装目录本身也要收掉。`dirifempty` 而不是 `filesandordirs`：装到别人
 ; 已有的目录里时（比如用户选了 D:\Tools），里面可能有他自己的东西，只删空目录。
 ; 只靠 Inno 自己的记录不够 —— 目录在安装之前就存在时，它不认为是自己建的。
@@ -241,6 +263,17 @@ end;
 /// 一半失败 —— 目录里留下新旧混杂的一堆文件，比"装失败"难查得多。
 ///
 /// 失败就中止（返回非空字符串）：硬装下去只会得到更乱的状态。
+function HasLegacyLayout(const Dir: String): Boolean;
+begin
+  Result := (not DirExists(Dir + '\resources')) and
+            (FileExists(Dir + '\stream-server.exe') or
+             DirExists(Dir + '\selkies-web') or DirExists(Dir + '\games') or
+             DirExists(Dir + '\logs') or DirExists(Dir + '\state') or
+             DirExists(Dir + '\tools\agent') or
+             FileExists(Dir + '\stream-config.toml') or
+             FileExists(Dir + '\cert.pem') or FileExists(Dir + '\key.pem'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
@@ -248,27 +281,18 @@ var
 begin
   Result := '';
 
-  // 旧版本（那个自带 payload 的 stream-setting.exe）默认装在 %LOCALAPPDATA%。
-  // 这里默认装到 Program Files，两份会抢同一个 8080，而计划任务是同一个
-  // 名字 —— 后装的那份会把任务的动作路径改成自己，先装的那份从此没人管，
-  // 但进程还活着。这种情况只能留一份，先问清楚。
-  OldDir := ExpandConstant('{localappdata}\cloud-stream');
-  if (CompareText(ExpandConstant('{app}'), OldDir) <> 0)
-     and FileExists(OldDir + '\stream-server.exe') then
+  if HasLegacyLayout(ExpandConstant('{app}')) then
   begin
-    Log('发现旧位置：' + OldDir);
-    if not WizardSilent then
-    begin
-      if MsgBox('这台机器的 ' + OldDir + ' 里还有一份 cloud-stream。' + #13#10 + #13#10 +
-                '两份会抢同一个端口（8080），计划任务也是同一个名字，只能留一份。' + #13#10 + #13#10 +
-                '建议：先把那边的整个目录删掉（便携版没有卸载器），' +
-                '再把那边的 stream-config.toml 抄过来。' + #13#10 + #13#10 +
-                '现在继续安装吗？', mbConfirmation, MB_YESNO) <> IDYES then
-      begin
-        Result := '已经有一份装在 ' + OldDir + '，没有继续。';
-        Exit;
-      end;
-    end;
+    Result := '检测到旧版 cloud-stream 目录布局。当前版本使用 resources\ 资源目录且不支持旧安装迁移，请先卸载旧版本，再重新安装。';
+    Log('旧布局目录，拒绝覆盖安装：' + ExpandConstant('{app}'));
+    Exit;
+  end;
+
+  if HasLegacyLayout(ExpandConstant('{localappdata}\cloud-stream')) then
+  begin
+    Result := '检测到旧版 cloud-stream 目录布局（' + ExpandConstant('{localappdata}\cloud-stream') + '）。请先卸载旧版本，再重新安装。';
+    Log('旧布局目录：' + ExpandConstant('{localappdata}\cloud-stream'));
+    Exit;
   end;
 
   // 全新安装：目标目录里没有控制台，就没有什么要收的。

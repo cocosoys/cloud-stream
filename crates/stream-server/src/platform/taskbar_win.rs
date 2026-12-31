@@ -362,7 +362,7 @@ fn restore_hidden() -> usize {
 
 fn state_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("logs").join(STATE_FILE))
+    Some(crate::layout::at(exe.parent()?, crate::layout::LOGS_DIR).join(STATE_FILE))
 }
 
 /// 落盘。写不成只影响"强杀后能不能自愈"，不该拦住串流 —— 与录音设备账本

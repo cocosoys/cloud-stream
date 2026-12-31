@@ -25,16 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// 整包分发里前端的目录名（`--dist`）。
-const DIST_DIR: &str = "selkies-web";
-const LOG_DIR: &str = "logs";
-/// 启动器的日志。和服务自己的 `stream-server.log` 分开：这个文件记的是"起没起
-/// 来、为什么没起来"，服务日志记的是起来之后发生了什么。合并的话，一个每分
-/// 钟跑一次的探针会把真正的服务日志冲成一片噪声。
-const WATCHDOG_LOG: &str = "watchdog.log";
-const SERVER_LOG: &str = "stream-server.log";
-const CERT_FILE: &str = "cert.pem";
-const KEY_FILE: &str = "key.pem";
+use crate::layout;
 
 /// 单实例互斥量。
 ///
@@ -85,12 +76,12 @@ pub fn stamp_for_log() -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}Z")
 }
 
-/// 往 `logs\watchdog.log` 追加一行。
+/// 往 `resources\logs\watchdog.log` 追加一行。
 ///
 /// 写不进去就算了：这条路径上没有任何地方能报告失败，而它存在的理由恰恰是
 /// “服务没起来时也要留下痕迹”。为了记一句日志而让服务起不来是本末倒置。
 pub fn note(root: &Path, message: &str) {
-    let dir = root.join(LOG_DIR);
+    let dir = layout::at(root, layout::LOGS_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -98,7 +89,7 @@ pub fn note(root: &Path, message: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(WATCHDOG_LOG))
+        .open(layout::at(root, layout::WATCHDOG_LOG))
     {
         let _ = writeln!(file, "[{}] {message}", stamp_for_log());
     }
@@ -151,37 +142,22 @@ fn upload_dir() -> Option<PathBuf> {
 fn build(extra: &[String]) -> Result<Vec<String>, String> {
     let dir = root().ok_or_else(|| "拿不到 exe 所在目录".to_owned())?;
 
-    let logs = dir.join(LOG_DIR);
+    let logs = layout::at(&dir, layout::LOGS_DIR);
     std::fs::create_dir_all(&logs)
         .map_err(|e| format!("建不出日志目录 {}：{e}", logs.display()))?;
 
-    // 配置必须存在。缺了它服务照样能起 —— 用 1080p30 的默认值，看起来一切正
-    // 常，却把每一处调过的值都忽略了。那正是这套拆分最想消灭的故障：**静默**
-    // 地不用你的配置。所以这里拒绝启动，并且说清缺的是哪几份 —— 只报 `config.toml`
-    // 会让人盯着手上那个 `stream-config.toml` 发愣。
+    // 配置必须存在，且只认新布局 `resources\config\stream-config.toml`。
     let config = crate::configfile::resolve(None)
         .ok_or_else(|| "推不出配置文件路径".to_owned())?;
     if !config.exists() {
-        let listed = if config.file_name().and_then(|n| n.to_str())
-            == Some(crate::configfile::BUNDLE_CONFIG)
-        {
-            format!(
-                "{}（也没找到 config.toml）",
-                config.display()
-            )
-        } else {
-            format!(
-                "{}（也没找到 {}）",
-                config.display(),
-                config.with_file_name(crate::configfile::BUNDLE_CONFIG).display()
-            )
-        };
         return Err(format!(
-            "缺少配置文件 {listed}。它随整包分发，缺了就不该在默认值上静默启动"
+            "缺少配置文件 {}（新布局固定位于 {}）。请重新安装 cloud-stream，或从模板放入该文件。",
+            config.display(),
+            layout::CONFIG_FILE
         ));
     }
 
-    let dist = dir.join(DIST_DIR);
+    let dist = layout::at(&dir, layout::WEB_DIST_DIR);
     if !dist.exists() {
         note(
             &dir,
@@ -197,7 +173,11 @@ fn build(extra: &[String]) -> Result<Vec<String>, String> {
     let file_cfg = crate::configfile::load(&config).ok();
     let report_url = file_cfg.as_ref().and_then(|f| f.mc_report_url.as_deref());
     let report_ip = file_cfg.as_ref().and_then(|f| f.mc_report_ip.as_deref());
-    match crate::tls::ensure_cert(&dir, report_url, report_ip) {
+    let config_dir = layout::at(&dir, layout::CONFIG_DIR);
+    if let Err(err) = std::fs::create_dir_all(&config_dir) {
+        note(&dir, &format!("建不出配置目录 {}：{err}", config_dir.display()));
+    }
+    match crate::tls::ensure_cert(&config_dir, report_url, report_ip) {
         Ok(Some(msg)) => note(&dir, &msg),
         Ok(None) => {}
         Err(err) => note(&dir, &format!("本机证书不可用：{err}")),
@@ -210,18 +190,18 @@ fn build(extra: &[String]) -> Result<Vec<String>, String> {
     };
     push("--config", &config.to_string_lossy());
     push("--dist", &dist.to_string_lossy());
-    push("--log", &logs.join(SERVER_LOG).to_string_lossy());
+    push("--log", &layout::at(&dir, layout::SERVER_LOG).to_string_lossy());
 
     // TLS 是有条件的：没有证书的包也必须能跑（明文 HTTP）。剪贴板同步要安全
     // 上下文，所以“缺证书”这件事要**记一笔**，而不是悄悄降级 —— 否则现象是
     // “复制粘贴不工作”，而任何日志里都找不到原因。
-    let cert = dir.join(CERT_FILE);
-    let key = dir.join(KEY_FILE);
+    let cert = layout::at(&dir, layout::CERT_FILE);
+    let key = layout::at(&dir, layout::KEY_FILE);
     if cert.exists() && key.exists() {
         push("--tls-cert", &cert.to_string_lossy());
         push("--tls-key", &key.to_string_lossy());
     } else {
-        note(&dir, "没有 cert.pem/key.pem —— 走明文 HTTP，剪贴板同步关闭");
+        note(&dir, "没有 resources/config/cert.pem 与 key.pem —— 走明文 HTTP，剪贴板同步关闭");
     }
 
     if let Some(upload) = upload_dir() {
@@ -241,7 +221,7 @@ fn build(extra: &[String]) -> Result<Vec<String>, String> {
         .as_ref()
         .and_then(|file| file.auth_token.clone())
         .filter(|token| !token.is_empty());
-    match auth_from_config.or_else(|| crate::configfile::read_legacy_token(&dir)) {
+    match auth_from_config {
         Some(_) => note(&dir, "已设置访问口令 —— 浏览器要在地址后加 ?token="),
         None => note(&dir, "没有设置访问口令 —— 能连上端口的人都能访问 /api/*"),
     }

@@ -4,7 +4,11 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -16,14 +20,21 @@ using System.Threading;
 public static class CloudSessionAgent
 {
     static string Port = "8090";
+    // 显式配置的 auth_token（stream-config.toml 或 --key）。绑定口令不缓存在这里：
+    // 每次请求都从 state\binding.json 重新读，绑定/解绑立即生效，无需重启 agent。
     static string CloudKey = "";
+    static int AgentInternalPort = 18090;
+    static bool AgentTlsFront = true;
     // 猜错也只是多一次重试（StreamCall 里会纠正并记住），所以这里给一个保守起点。
     static string StreamBase = "https://127.0.0.1:8080";
     static int StreamPort = 8080;
-    // 默认根按“含 stream-server.exe 的那一级目录”推导，兼容 agent 放在
-    // <root>\tools\agent 的安装布局；显式 --root= 仍然优先。
+    // 默认根按“exe 所在目录（根目录）含 stream-server.exe”推导；显式 --root= 只改游戏根目录。
     static string Root = FindInstallRoot();
-    static string GamesRoot = Path.Combine(Root, "games");
+    static string ConfigDir { get { return Path.Combine(Root, "resources", "config"); } }
+    static string StateDir { get { return Path.Combine(Root, "resources", "state"); } }
+    static string LogsDir { get { return Path.Combine(Root, "resources", "logs"); } }
+    static string DiagnosticsDir { get { return Path.Combine(Root, "resources", "diagnostics"); } }
+    static string GamesRoot = Path.Combine(Root, "resources", "game", "minecraft");
     // 下面这几项**没有默认值**：它们回答的是"这台机器起哪个客户端、连哪台服"，
     // 只有 config + ERP 下发知道答案。写死一个实验室取值的结果不是"能跑"，而是
     // "能跑但跑错"——连到别人的服、起错版本，日志里一切都正常，最难查。
@@ -83,8 +94,8 @@ public static class CloudSessionAgent
     static string ClientDir { get { return Path.Combine(GamesRoot, "clients", ClientDirName); } }
     static string ClientVersionFile { get { return Path.Combine(ClientDir, "cloud-client.version"); } }
     static string RuntimeDir { get { return Path.Combine(GamesRoot, "runtime"); } }
-    // Java 运行时只认安装根下的 resources\java\jdk-<主版本>\，与客户端包运行目录互不混用。
-    static string JavaResourceDir { get { return Path.Combine(Root, "resources", "java"); } }
+    // Java 运行时只认 resources\game\minecraft\java\jdk-<主版本>\，与客户端包运行目录互不混用。
+    static string JavaResourceDir { get { return Path.Combine(GamesRoot, "java"); } }
 
     // ===== Java 运行时下发进度（独立于客户端包 Up*，两把锁分开，互不覆盖） =====
     static object RjLock = new object();
@@ -171,6 +182,8 @@ public static class CloudSessionAgent
         var cfg = ReadToml(ConfigPath);
         string v;
         if (cfg.TryGetValue("auth_token", out v) && !string.IsNullOrEmpty(v.Trim())) CloudKey = v.Trim();
+        if (cfg.TryGetValue("agent_internal_port", out v)) { int ap; if (int.TryParse(v.Trim(), out ap) && ap > 0) AgentInternalPort = ap; }
+        if (cfg.TryGetValue("agent_tls", out v)) AgentTlsFront = !(v.Trim().Equals("false", StringComparison.OrdinalIgnoreCase) || v.Trim() == "0" || v.Trim().Equals("off", StringComparison.OrdinalIgnoreCase));
         if (cfg.TryGetValue("game_instance", out v) && !string.IsNullOrEmpty(v.Trim())) InstanceId = v.Trim();
         if (cfg.TryGetValue("game_root", out v))
         {
@@ -181,14 +194,15 @@ public static class CloudSessionAgent
         // 客户端连 MC 的端口可以和平台 Web 端口不同（HTTP-Over-MC 平台：Web 占 25580，MC 在 25574）。
         // 写在 toml 里而不是命令行，因为安装器用 VBS 包装启动，命令行参数根本传不进去。
         if (cfg.TryGetValue("game_port", out v)) { int gp; if (int.TryParse(v.Trim(), out gp) && gp > 0) GamePort = gp; }
-        // 是否 TLS 要跟 stream-server 用**同一份证据**：它在启动时只看 <root>\cert.pem
-        // 与 key.pem 是否存在就开 TLS（见 run.rs），toml 里的 tls_cert/tls_key 只是
-        // 换个位置放证书。以前这里只看 toml 的两个键，设备上证书是安装时就生成在
-        // 根目录的，于是 agent 一律走 http 去打 TLS 端口。证书存在即 https。
+        // 是否 TLS 要跟 stream-server 用**同一份证据**：它在启动时只看
+        // resources\config\cert.pem 与 key.pem 是否存在就开 TLS（见 run.rs），
+        // toml 里的 tls_cert/tls_key 只是换个位置放证书或关掉 TLS。
         bool tls = cfg.ContainsKey("tls_cert") && cfg["tls_cert"].Trim().Length > 0
                 && cfg.ContainsKey("tls_key") && cfg["tls_key"].Trim().Length > 0;
-        if (!tls && File.Exists(Path.Combine(Root, "cert.pem")) && File.Exists(Path.Combine(Root, "key.pem")))
+        if (!tls && File.Exists(Path.Combine(ConfigDir, "cert.pem")) && File.Exists(Path.Combine(ConfigDir, "key.pem")))
             tls = true;
+        if (cfg.TryGetValue("tls_cert", out v) && v.Trim().Length > 0) TlsCertPath = v.Trim();
+        if (cfg.TryGetValue("tls_key", out v) && v.Trim().Length > 0) TlsKeyPath = v.Trim();
         StreamBase = (tls ? "https://127.0.0.1:" : "http://127.0.0.1:") + StreamPort;
         // mc_report_url 是 WebGame 的完整 endpoint；取它的 scheme/host/port 当游戏进服地址。
         if (cfg.TryGetValue("mc_report_url", out v) && !string.IsNullOrEmpty(v.Trim()))
@@ -323,34 +337,110 @@ public static class CloudSessionAgent
         是完全正常的"还没绑过"状态。 */
     static string BindingToken()
     {
+        string token = ReadBindingToken();
+        if (token.Length > 0) Say("口令取自 state\\binding.json（stream-config.toml 没有 auth_token）");
+        return token;
+    }
+
+    /** 纯读取绑定口令，不写日志；门禁每次请求都走这里，日志会刷屏也会泄露。 */
+    static string ReadBindingToken()
+    {
         try
         {
-            string file = Path.Combine(Root, "state", "binding.json");
+            string file = Path.Combine(StateDir, "binding.json");
             if (!File.Exists(file)) return "";
             string text = File.ReadAllText(file);
             var m = Regex.Match(text, "\"token\"\\s*:\\s*\"([^\"]+)\"");
-            if (m.Success)
-            {
-                Say("口令取自 state\\binding.json（stream-config.toml 没有 auth_token）");
-                return m.Groups[1].Value.Trim();
-            }
+            if (m.Success) return m.Groups[1].Value.Trim();
         }
-        catch (Exception e) { Say("读 state\\binding.json 失败：" + e.Message); }
+        catch (Exception) { }
         return "";
     }
 
-    static string FindInstallRoot()    {
-        string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-        string dir = baseDir;
-        for (int i = 0; i < 4 && !string.IsNullOrEmpty(dir); i++)
+    /** 当前生效的令牌：显式 auth_token 优先，其次 state\binding.json；都空 = 未设防。 */
+    static List<string> ActiveKeys()
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrEmpty(CloudKey) && CloudKey.Trim().Length > 0) list.Add(CloudKey.Trim());
+        string bt = ReadBindingToken();
+        if (bt.Length > 0 && !list.Contains(bt)) list.Add(bt);
+        return list;
+    }
+
+    static string ActiveKey()
+    {
+        var keys = ActiveKeys();
+        return keys.Count > 0 ? keys[0] : "";
+    }
+
+    /** 常量时间比较：长度不等也走一遍哈希比较，不因首个字节不同提前返回。 */
+    static bool TokenEquals(string a, string b)
+    {
+        if (a == null || b == null) return false;
+        byte[] ha = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(a));
+        byte[] hb = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(b));
+        int diff = 0;
+        for (int i = 0; i < ha.Length; i++) diff |= ha[i] ^ hb[i];
+        return diff == 0;
+    }
+
+    static bool ValidateToken(string presented)
+    {
+        if (string.IsNullOrEmpty(presented)) return false;
+        foreach (string k in ActiveKeys())
+            if (TokenEquals(k, presented)) return true;
+        return false;
+    }
+
+    /** 取请求里出示的令牌：X-Cloud-Key / Bearer / ?token= / Cookie selkies_token。 */
+    static List<string> PresentedTokens(HttpListenerContext ctx)
+    {
+        var list = new List<string>();
+        try
         {
-            if (File.Exists(Path.Combine(dir, "stream-server.exe"))) return dir;
-            dir = Path.GetDirectoryName(dir);
+            string xk = ctx.Request.Headers["X-Cloud-Key"];
+            if (!string.IsNullOrEmpty(xk)) list.Add(xk.Trim());
+            string auth = ctx.Request.Headers["Authorization"];
+            if (!string.IsNullOrEmpty(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                list.Add(auth.Substring(7).Trim());
+            string q = ctx.Request.QueryString["token"];
+            if (!string.IsNullOrEmpty(q)) list.Add(q.Trim());
+            var cookie = ctx.Request.Cookies["selkies_token"];
+            if (cookie != null && !string.IsNullOrEmpty(cookie.Value)) list.Add(cookie.Value.Trim());
         }
-        // 兜底：agent 通常在 <root>\tools\agent，往上两级就是 root。
-        string up1 = Path.GetDirectoryName(baseDir);
-        string up2 = up1 == null ? null : Path.GetDirectoryName(up1);
-        return string.IsNullOrEmpty(up2) ? baseDir : up2;
+        catch (Exception) { }
+        return list;
+    }
+
+    static bool RequestAuthorized(HttpListenerContext ctx)
+    {
+        var keys = ActiveKeys();
+        if (keys.Count == 0) return true; // 未绑定且无显式 auth_token：全部开放
+        foreach (string presented in PresentedTokens(ctx))
+            if (ValidateToken(presented)) return true;
+        return false;
+    }
+
+    static bool RequestAuthenticated(HttpListenerContext ctx)
+    {
+        var keys = ActiveKeys();
+        if (keys.Count == 0) return true;
+        foreach (string presented in PresentedTokens(ctx))
+            if (ValidateToken(presented)) return true;
+        return false;
+    }
+
+    static void WriteCookie(HttpListenerContext ctx, string token)
+    {
+        string cookie = "selkies_token=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000";
+        ctx.Response.AddHeader("Set-Cookie", cookie);
+    }
+
+    static string FindInstallRoot()
+    {
+        string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        // agent 位于安装根目录，与 stream-server.exe 同级；新布局不做旧目录回退。
+        return baseDir;
     }
 
     static void SaveSession(string id, string player)
@@ -388,6 +478,7 @@ public static class CloudSessionAgent
             else if (a.StartsWith("--server-host=")) cliServerHost = a.Substring(14);
             else if (a.StartsWith("--server-port=")) { int p; if (int.TryParse(a.Substring(14), out p)) cliServerPort = p; }
         }
+        if (string.IsNullOrEmpty(ConfigPath)) ConfigPath = Path.Combine(ConfigDir, "stream-config.toml");
         LoadConfig(ConfigPath);
         // 命令行显式值优先于配置文件；安装器只传 --config，不再传密钥。
         if (cliKey.Length > 0) CloudKey = cliKey;
@@ -399,7 +490,7 @@ public static class CloudSessionAgent
         if (cliServerHost.Length > 0) ServerHost = cliServerHost;
         if (cliServerPort > 0) ServerPort = cliServerPort;
         if (cliGamePort > 0) GamePort = cliGamePort;
-        LogFile = Path.Combine(Root, "logs", "agent.log");
+        LogFile = Path.Combine(LogsDir, "agent.log");
         // 客户端目录/版本没在命令行里给全时，从 <game_root>\instances\<game_instance>.json 派生。
         // 这样切版本只改 stream-config.toml 的 game_instance 一处，不必再改 run-120.cmd——
         // 两份真相（cmd 参数 + 配置）一旦漂移，就会出现"配置说 1.20.1、实际起 1.12.2"的怪状。
@@ -430,13 +521,6 @@ public static class CloudSessionAgent
         if (!clientReady)
             Say("客户端尚未就绪（targetDir='" + ClientDirName + "' version='" + Version
                 + "'）：agent 继续运行，/session/prepare 会返回 503，直到通过 /client/redeploy 投放客户端");
-        // 安装布局约定：安装包不带 JDK，但允许管理员把一份 8 放在 <root>\tools\jdk8。
-        // 只有真的存在才用它；不存在就留空，让 stream-server 按版本 json 自己挑。
-        if (JavaPath.Length == 0)
-        {
-            string conv = Path.Combine(Root, "tools", "jdk8", "bin", "javaw.exe");
-            if (File.Exists(conv)) JavaPath = conv;
-        }
         if (ServerHost.Length == 0 || ServerPort <= 0)
             Say("警告：还不知道要连哪台游戏服（stream-config.toml 无 mc_report_url，也未给"
                 + " --server-host/--server-port）。/session/prepare 会一直拒绝，直到 ERP 在请求里带 gameServer。");
@@ -447,12 +531,10 @@ public static class CloudSessionAgent
         // binding.rs 的注释）。agent 若只看 stream-config.toml，就会在一台已经
         // 绑好、一切正常的机器上认定"没有口令"然后退出。读同一个文件才是同一个
         // 真相；`auth_token` 显式写了就还是它优先（多租户/手写口令的场合）。
-        if (CloudKey.Trim().Length == 0) CloudKey = BindingToken();
-        if (CloudKey.Trim().Length == 0)
-        {
-            Say("auth_token 为空：请先启动 stream-server 让它生成口令，或用 --key 指定与 WebGame cloud-key 相同的值。");
-            return 2;
-        }
+        // #16：未绑定时允许无密钥启动。门禁改为按请求动态计算（ActiveKeys：
+        // 显式 auth_token ∪ state\binding.json），不再在启动时缓存或直接 return 2。
+        if (CloudKey.Trim().Length == 0 && ReadBindingToken().Length == 0)
+            Say("未绑定且未配置 auth_token：维护面与既有接口当前开放；绑定成功后自动要求令牌，无需重启");
 
         // 重启后恢复会话号（若游戏其实已经停了，后续 /session/end 会把它收尾）
         try
@@ -495,12 +577,36 @@ public static class CloudSessionAgent
         }
         catch (Exception ex) { Say("bootstrap games dirs failed: " + ex.Message); }
 
+        // #16：默认把真实端口（8090）交给 TLS 识别前置层，HttpListener 只监听回环：
+        // 同一端口同时接受 HTTPS（TLS 终止后转发）与旧版 HTTP，WebGame 与浏览器
+        // 都能用；证书复用 stream-server 根目录的 cert.pem/key.pem，不额外需要
+        // 管理员绑定证书。若前置层不可用，退回旧的 http://+:端口 直连。
         var listener = new HttpListener();
-        listener.Prefixes.Add("http://+:" + Port + "/");
-        try { listener.Start(); }
-        catch (Exception ex) { Say("listen failed: " + ex.Message); return 1; }
+        bool frontMode = false;
+        if (AgentTlsFront)
+        {
+            try
+            {
+                listener.Prefixes.Add("http://127.0.0.1:" + AgentInternalPort + "/");
+                listener.Start();
+                StartTcpFront(int.Parse(Port), AgentInternalPort);
+                frontMode = true;
+            }
+            catch (Exception ex)
+            {
+                Say("TLS 前置端口启动失败，退回 HTTP 直连：" + ex.Message);
+                try { listener.Close(); } catch (Exception) { }
+                listener = new HttpListener();
+            }
+        }
+        if (!frontMode)
+        {
+            listener.Prefixes.Add("http://+:" + Port + "/");
+            try { listener.Start(); }
+            catch (Exception ex) { Say("listen failed: " + ex.Message); return 1; }
+        }
         Say("cloud-session-agent listening on " + Port + " (config=" + (ConfigPath.Length == 0 ? "-" : ConfigPath)
-            + ", report=" + McUrl() + ")");
+            + ", report=" + McUrl() + ", mode=" + (frontMode ? "HTTP/HTTPS on same port -> 127.0.0.1:" + AgentInternalPort : "http-only") + ")");
 
         // 进度推送线程：更新期间 5s 一推，空闲时低频推（同时从响应里刷新间隔配置）
         Thread progressThread = new Thread(delegate() { ProgressLoop(); });
@@ -710,14 +816,22 @@ public static class CloudSessionAgent
     static void Handle(HttpListenerContext ctx)
     {
         string path = ctx.Request.Url.AbsolutePath.TrimEnd('/').ToLowerInvariant();
+        if (path == "") path = "/";
         try
         {
-            if (!Authorized(ctx)) { Respond(ctx, 401, "{\"ok\":false,\"error\":\"unauthorized\"}"); return; }
-            if (path == "/health" || path == "")
+            // 公开面：最小探活、维护页静态壳、登录与鉴权元信息。维护页壳公开
+            // 才能让绑定后的浏览器显示"需要令牌"输入框；真正的 API 全部过门禁。
+            if (path == "/health") { Respond(ctx, 200, HealthJson()); return; }
+            if (path == "/admin" || path == "/") { AdminPage(ctx); return; }
+            if (path == "/admin/api/meta") { Respond(ctx, 200, MetaJson(ctx)); return; }
+            if (path == "/admin/api/login") { AdminLogin(ctx); return; }
+            if (path.StartsWith("/admin/api/"))
             {
-                Respond(ctx, 200, HealthJson());
+                if (!RequestAuthorized(ctx)) { Unauthorized(ctx); return; }
+                AdminApi(ctx, path);
                 return;
             }
+            if (!RequestAuthorized(ctx)) { Unauthorized(ctx); return; }
             if (path == "/session/prepare") { Prepare(ctx); return; }
             if (path == "/session/end") { End(ctx); return; }
             if (path == "/session/status") { Respond(ctx, 200, HealthJson()); return; }
@@ -747,8 +861,22 @@ public static class CloudSessionAgent
 
     static bool Authorized(HttpListenerContext ctx)
     {
-        string k = ctx.Request.Headers["X-Cloud-Key"];
-        return !string.IsNullOrEmpty(k) && k == CloudKey;
+        return RequestAuthorized(ctx);
+    }
+
+    static void Unauthorized(HttpListenerContext ctx)
+    {
+        try
+        {
+            ctx.Response.StatusCode = 401;
+            try { ctx.Response.AddHeader("WWW-Authenticate", "Bearer realm=\"Selkies\""); } catch (Exception) { }
+            byte[] bytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\",\"auth_required\":true}");
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            ctx.Response.ContentLength64 = bytes.Length;
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+            ctx.Response.OutputStream.Close();
+        }
+        catch (Exception) { }
     }
 
     static string Escape(string s)
@@ -806,9 +934,15 @@ public static class CloudSessionAgent
     static string StreamCallOnce(string action, string body)
     {
         var wc = new WebClient();
-        wc.Headers["Authorization"] = "Bearer " + CloudKey;
+        string key = ActiveKey();
+        if (key.Length > 0)
+        {
+            wc.Headers["Authorization"] = "Bearer " + key;
+            wc.Headers["X-Cloud-Key"] = key;
+        }
         wc.Headers["Content-Type"] = "application/json";
-        string url = StreamBase + "/api/v1/" + action + "?token=" + Uri.EscapeDataString(CloudKey);
+        string url = StreamBase + "/api/v1/" + action;
+        if (key.Length > 0) url += "?token=" + Uri.EscapeDataString(key);
         if (body == null) return wc.DownloadString(url);
         return wc.UploadString(url, "POST", body);
     }
@@ -1371,11 +1505,10 @@ public static class CloudSessionAgent
             foreach (var v in vendors) CollectJavaHomes(Path.Combine(baseDir, v), 2, bins, seen);
         }
         CollectJavaHomes(Path.Combine(ClientDir, "runtime"), 4, bins, seen);
-        // 历史/实验室放置：云机 JDK8/17 在 C:\dev\jdk*，JDK25 在 tools\jdk25。
+        // 历史放置：云机 JDK8/17 在 C:\dev\jdk*，JDK25 在 tools\jdk25。
         CollectJavaHomes(@"C:\mc\jre8", 0, bins, seen);
         CollectJavaHomes(@"C:\dev\jdk8\jdk8u504-b01", 0, bins, seen);
         CollectJavaHomes(@"C:\dev", 1, bins, seen);
-        CollectJavaHomes(Path.Combine(Root, "tools"), 1, bins, seen);
         return bins;
     }
 
@@ -2240,6 +2373,7 @@ public static class CloudSessionAgent
 
         int javaMajor = IntOr(Field(body, "javaMajor"), 0);
         plan.RequestedMajor = javaMajor;
+        int requiredJava = RequiredJavaMajor(McVersion);
         string chosenJava = "";
         if (javaMajor > 0)
         {
@@ -2248,16 +2382,23 @@ public static class CloudSessionAgent
                 throw new JavaMissingException(javaMajor, ResourceJavaMajors());
             plan.JavaMajor = javaMajor;
         }
-        else if (!allowLegacyJava)
-        {
-            // reconfigure 未指定主版本时尽量沿用当前 Java，其次按 MC 版本推断。
-            string curJava = JavaPath.Length > 0 && File.Exists(JavaPath) ? JavaPath : "";
-            chosenJava = curJava.Length > 0 ? curJava : ResolveJavaForTarget(McVersion);
-            plan.JavaMajor = chosenJava.Length == 0 ? 0 : ProbeJavaMajor(chosenJava);
-        }
         else
         {
-            chosenJava = ResolveJavaForTarget(McVersion);
+            // 未指定主版本时也必须由云机自主检查：优先沿用当前可用 Java，
+            // 其次 resources\java 中已下发的同主版本 JDK，再扫描本机已有 Java。
+            // 仍找不到时按明确 java_missing 返回，不能把空路径交给 stream-server 变成技术性启动异常。
+            if (!allowLegacyJava)
+            {
+                string curJava = JavaPath.Length > 0 && File.Exists(JavaPath) ? JavaPath : "";
+                if (curJava.Length > 0 && (requiredJava <= 0 || ProbeJavaMajor(curJava) == requiredJava))
+                    chosenJava = curJava;
+            }
+            if (chosenJava.Length == 0 && requiredJava > 0)
+                chosenJava = FindResourceJava(requiredJava);
+            if (chosenJava.Length == 0)
+                chosenJava = ResolveJavaForTarget(McVersion);
+            if (chosenJava.Length == 0 && requiredJava > 0)
+                throw new JavaMissingException(requiredJava, ResourceJavaMajors());
             plan.JavaMajor = chosenJava.Length == 0 ? 0 : ProbeJavaMajor(chosenJava);
         }
         plan.JavaExe = chosenJava;
@@ -2636,4 +2777,786 @@ public static class CloudSessionAgent
         }
         Directory.Delete(dir, true);
     }
+
+    // ====================================================================
+    // #16 网页维护控制台 + 同端口 HTTP/HTTPS + 动态门禁
+    // ====================================================================
+    static string TlsCertPath = "";
+    static string TlsKeyPath = "";
+    static bool FrontMode = false;
+    static X509Certificate2 _agentCert;
+    static readonly object CertLock = new object();
+
+    static string B(bool v) { return v ? "true" : "false"; }
+
+    static void RespondText(HttpListenerContext ctx, int code, string contentType, string text)
+    {
+        try
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text ?? "");
+            ctx.Response.StatusCode = code;
+            ctx.Response.ContentType = contentType;
+            ctx.Response.ContentLength64 = bytes.Length;
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+            ctx.Response.OutputStream.Close();
+        }
+        catch (Exception) { }
+    }
+
+    static string MetaJson(HttpListenerContext ctx)
+    {
+        bool required = ActiveKeys().Count > 0;
+        bool authed = !required || RequestAuthorized(ctx);
+        return "{\"ok\":true,\"auth_required\":" + B(required)
+            + ",\"authenticated\":" + B(authed) + ",\"bound\":" + B(IsBoundFile()) + "}";
+    }
+
+    static bool IsBoundFile()
+    {
+        try
+        {
+            string f = Path.Combine(StateDir, "binding.json");
+            if (!File.Exists(f)) return false;
+            return Regex.IsMatch(File.ReadAllText(f), "\"state\"\\s*:\\s*\"bound\"");
+        }
+        catch (Exception) { return false; }
+    }
+
+    static string RedactBinding(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "{}";
+        return Regex.Replace(text, "(\"token\"\\s*:\\s*\")[^\"]*(\")", "$1***$2");
+    }
+
+    static void AdminPage(HttpListenerContext ctx)
+    {
+        try
+        {
+            string t = ctx.Request.QueryString["token"];
+            if (!string.IsNullOrEmpty(t) && ValidateToken(t))
+            {
+                WriteCookie(ctx, t);
+                ctx.Response.StatusCode = 302;
+                ctx.Response.AddHeader("Location", "/admin");
+                ctx.Response.OutputStream.Close();
+                return;
+            }
+        }
+        catch (Exception) { }
+        RespondText(ctx, 200, "text/html; charset=utf-8", AdminHtml);
+    }
+
+    static void AdminLogin(HttpListenerContext ctx)
+    {
+        string token = "";
+        try
+        {
+            if (ctx.Request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase))
+            {
+                string body = Body(ctx.Request);
+                token = Field(body, "token");
+                if (string.IsNullOrEmpty(token)) token = body.Trim();
+            }
+            if (string.IsNullOrEmpty(token)) token = ctx.Request.QueryString["token"];
+            if (string.IsNullOrEmpty(token))
+            {
+                var ps = PresentedTokens(ctx);
+                if (ps.Count > 0) token = ps[0];
+            }
+            if (ValidateToken(token))
+            {
+                WriteCookie(ctx, token);
+                Respond(ctx, 200, "{\"ok\":true}");
+                return;
+            }
+        }
+        catch (Exception) { }
+        Unauthorized(ctx);
+    }
+
+    static void Audit(string action, HttpListenerContext ctx, string result, string detail)
+    {
+        try
+        {
+            string dir = LogsDir;
+            Directory.CreateDirectory(dir);
+            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | "
+                + (ctx == null ? "-" : ctx.Request.RemoteEndPoint.Address.ToString()) + " | "
+                + action + " | " + result + " | " + (detail ?? "").Replace("\r", " ").Replace("\n", " ");
+            File.AppendAllText(Path.Combine(dir, "agent-audit.log"), line + "\r\n", new UTF8Encoding(false));
+        }
+        catch (Exception) { }
+    }
+
+    static void AdminApi(HttpListenerContext ctx, string path)
+    {
+        string method = ctx.Request.HttpMethod.ToUpperInvariant();
+        try
+        {
+            if (path == "/admin/api/overview" && method == "GET") { Respond(ctx, 200, OverviewJson()); return; }
+            if (path == "/admin/api/service" && method == "POST") { AdminService(ctx); return; }
+            if (path == "/admin/api/config" && method == "GET") { AdminConfigGet(ctx); return; }
+            if (path == "/admin/api/config" && method == "POST") { AdminConfigSet(ctx); return; }
+            if (path == "/admin/api/logs" && method == "GET") { AdminLogs(ctx); return; }
+            if (path == "/admin/api/logs/download" && method == "GET") { AdminLogDownload(ctx); return; }
+            if (path == "/admin/api/diagnose" && (method == "GET" || method == "POST")) { AdminDiagnose(ctx); return; }
+            if (path == "/admin/api/diagnose/download" && method == "GET") { AdminDiagnoseDownload(ctx); return; }
+            if (path == "/admin/api/update/check" && method == "GET") { AdminUpdate(ctx, "check"); return; }
+            if (path == "/admin/api/update/apply" && method == "POST") { AdminUpdate(ctx, "apply"); return; }
+            if (path == "/admin/api/binding" && method == "GET") { AdminBindingStatus(ctx); return; }
+            if (path == "/admin/api/binding/unbind" && method == "POST") { AdminUnbind(ctx); return; }
+            if (path == "/admin/api/audit" && method == "GET") { AdminAudit(ctx); return; }
+            if (path == "/admin/api/env/clear" && method == "POST") { AdminEnvClear(ctx); return; }
+            Respond(ctx, 404, "{\"ok\":false,\"error\":\"unknown admin api\"}");
+        }
+        catch (Exception ex)
+        {
+            Respond(ctx, 500, "{\"ok\":false,\"error\":" + JsonStr(ex.Message) + "}");
+        }
+    }
+
+    static string AgentVersion()
+    {
+        try { return System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(); }
+        catch (Exception) { return "0.0.0.0"; }
+    }
+
+    static string ToolResultJson(bool ok, int exit, string stdout, string stderr, string extra)
+    {
+        string s = "{\"ok\":" + B(ok) + ",\"exit\":" + exit + ",\"stdout\":" + JsonStr(stdout ?? "")
+            + ",\"stderr\":" + JsonStr(stderr ?? "");
+        if (!string.IsNullOrEmpty(extra)) s += "," + extra;
+        return s + "}";
+    }
+
+    static void RunToolList(string exe, List<string> args, int timeoutMs, out int exit, out string stdout, out string stderr)
+    {
+        exit = -1; stdout = ""; stderr = "";
+        if (!File.Exists(exe)) { stderr = "找不到可执行文件：" + exe; return; }
+        var psi = new ProcessStartInfo();
+        psi.FileName = exe;
+        psi.Arguments = string.Join(" ", args.ConvertAll(QArg).ToArray());
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.WorkingDirectory = Root;
+        var p = new Process();
+        p.StartInfo = psi;
+        string so = ""; string se = "";
+        try
+        {
+            p.Start();
+            Thread t1 = new Thread(delegate() { try { so = p.StandardOutput.ReadToEnd(); } catch (Exception) { } });
+            Thread t2 = new Thread(delegate() { try { se = p.StandardError.ReadToEnd(); } catch (Exception) { } });
+            t1.IsBackground = true; t2.IsBackground = true; t1.Start(); t2.Start();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                try { p.Kill(); } catch (Exception) { }
+                se = "执行超时（" + timeoutMs + "ms）;" + se;
+            }
+            else exit = p.ExitCode;
+            t1.Join(1500); t2.Join(1500);
+        }
+        catch (Exception ex) { se = ex.Message; }
+        finally { try { p.Dispose(); } catch (Exception) { } }
+        stdout = so; stderr = se;
+    }
+
+    static string QArg(string s)
+    {
+        if (s == null) return "\"\"";
+        if (s.IndexOfAny(new char[] { ' ', '\t', '"' }) < 0) return s;
+        return "\"" + s.Replace("\"", "\\\"") + "\"";
+    }
+
+    static List<string> WithConfig(List<string> args)
+    {
+        if (!string.IsNullOrEmpty(ConfigPath) && File.Exists(ConfigPath))
+        {
+            args.Add("--config");
+            args.Add(ConfigPath);
+        }
+        return args;
+    }
+
+    static string OverviewJson()
+    {
+        var sb = new StringBuilder();
+        string streamHealth = ""; string streamErr = "";
+        try { streamHealth = StreamCall("health", null); }
+        catch (Exception ex) { streamErr = ex.Message; }
+        var proc = Process.GetProcessesByName("stream-server");
+        bool streamRunning = proc.Length > 0;
+        foreach (var p in proc) { try { p.Dispose(); } catch (Exception) { } }
+        var bindingText = "";
+        try
+        {
+            string bf = Path.Combine(StateDir, "binding.json");
+            if (File.Exists(bf)) bindingText = RedactBinding(File.ReadAllText(bf));
+        }
+        catch (Exception ex) { bindingText = "{\"read_error\":" + JsonStr(ex.Message) + "}"; }
+        long free = 0, total = 0;
+        try
+        {
+            var di = new DriveInfo(Path.GetPathRoot(Root));
+            free = di.AvailableFreeSpace; total = di.TotalSize;
+        }
+        catch (Exception) { }
+        int srvTask = -1, agentTask = -1;
+        try
+        {
+            int e; string o, er;
+            RunToolList("schtasks.exe", new List<string>(new string[] { "/Query", "/TN", "MCStreamSrv" }), 4000, out e, out o, out er);
+            srvTask = e;
+            RunToolList("schtasks.exe", new List<string>(new string[] { "/Query", "/TN", "MCStreamAgent" }), 4000, out e, out o, out er);
+            agentTask = e;
+        }
+        catch (Exception) { }
+        string quser = "";
+        try { int e; string o, er; RunToolList("quser.exe", new List<string>(), 4000, out e, out o, out er); if (e == 0) quser = o.Trim(); } catch (Exception) { }
+        string gpu = "";
+        try
+        {
+            int e; string o, er;
+            RunToolList("powershell.exe", new List<string>(new string[] { "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name" }), 5000, out e, out o, out er);
+            if (e == 0) gpu = o.Trim();
+        }
+        catch (Exception) { }
+
+        sb.Append("{\"ok\":true");
+        sb.Append(",\"agent\":{\"version\":").Append(JsonStr(AgentVersion()))
+            .Append(",\"root\":").Append(JsonStr(Root))
+            .Append(",\"port\":").Append(JsonStr(Port))
+            .Append(",\"frontMode\":").Append(B(FrontMode))
+            .Append(",\"configPath\":").Append(JsonStr(ConfigPath))
+            .Append(",\"streamPort\":").Append(StreamPort)
+            .Append(",\"streamBase\":").Append(JsonStr(StreamBase)).Append("}");
+        sb.Append(",\"session\":{\"id\":").Append(JsonStr(CurrentSession))
+            .Append(",\"player\":").Append(JsonStr(Player))
+            .Append(",\"version\":").Append(JsonStr(LocalVersion()))
+            .Append(",\"clientDir\":").Append(JsonStr(ClientDirName)).Append("}");
+        sb.Append(",\"stream\":{\"processRunning\":").Append(B(streamRunning))
+            .Append(",\"health\":").Append(string.IsNullOrEmpty(streamHealth) ? "null" : streamHealth)
+            .Append(",\"error\":").Append(JsonStr(streamErr)).Append("}");
+        sb.Append(",\"binding\":").Append(string.IsNullOrEmpty(bindingText) ? "null" : bindingText);
+        sb.Append(",\"tasks\":{\"streamServer\":").Append(srvTask == 0 ? "true" : "false")
+            .Append(",\"agent\":").Append(agentTask == 0 ? "true" : "false").Append("}");
+        sb.Append(",\"sessions\":").Append(JsonStr(quser));
+        sb.Append(",\"gpu\":").Append(JsonStr(gpu));
+        sb.Append(",\"disk\":{\"freeBytes\":").Append(free).Append(",\"totalBytes\":").Append(total).Append("}");
+        sb.Append(",\"now\":").Append(JsonStr(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+        sb.Append("}");
+        return sb.ToString();
+    }
+
+    static void AdminService(HttpListenerContext ctx)
+    {
+        string body = Body(ctx.Request);
+        string action = Field(body, "action").Trim().ToLowerInvariant();
+        if (action != "start" && action != "stop" && action != "restart")
+        {
+            Respond(ctx, 400, "{\"ok\":false,\"error\":\"action must be start|stop|restart\"}");
+            return;
+        }
+        string tool = Path.Combine(Root, "stream-setting.exe");
+        int exit = 0; string allOut = ""; string allErr = "";
+        bool ok = true;
+        if (!File.Exists(tool))
+        {
+            Audit("service/" + action, ctx, "failed", "stream-setting.exe missing");
+            Respond(ctx, 500, "{\"ok\":false,\"error\":" + JsonStr("找不到维护命令行工具：" + tool) + "}");
+            return;
+        }
+        if (action == "restart")
+        {
+            int e1, e2; string o1, o2, r1, r2;
+            RunToolList(tool, new List<string>(new string[] { "--service", "stop" }), 45000, out e1, out o1, out r1);
+            RunToolList(tool, new List<string>(new string[] { "--service", "start" }), 45000, out e2, out o2, out r2);
+            ok = e1 == 0 && e2 == 0; exit = ok ? 0 : (e1 != 0 ? e1 : e2);
+            allOut = (o1 + "\n" + o2).Trim(); allErr = (r1 + "\n" + r2).Trim();
+        }
+        else
+        {
+            string o, r;
+            RunToolList(tool, new List<string>(new string[] { "--service", action }), 45000, out exit, out o, out r);
+            ok = exit == 0; allOut = o.Trim(); allErr = r.Trim();
+        }
+        Audit("service/" + action, ctx, ok ? "ok" : "failed", "exit=" + exit);
+        Respond(ctx, 200, ToolResultJson(ok, exit, allOut, allErr, null));
+    }
+
+    static void AdminConfigGet(HttpListenerContext ctx)
+    {
+        var args = WithConfig(new List<string>(new string[] { "--ops", "config-get", "--ops-json" }));
+        int exit; string o, r;
+        RunToolList(Path.Combine(Root, "stream-server.exe"), args, 10000, out exit, out o, out r);
+        string trimmed = (o ?? "").Trim();
+        string data = (trimmed.StartsWith("{") || trimmed.StartsWith("[")) ? trimmed : "null";
+        Respond(ctx, exit == 0 ? 200 : 500, "{\"ok\":" + B(exit == 0) + ",\"exit\":" + exit
+            + ",\"data\":" + data + ",\"stdout\":" + JsonStr(o) + ",\"stderr\":" + JsonStr(r) + "}");
+    }
+
+    static void AdminConfigSet(HttpListenerContext ctx)
+    {
+        string body = Body(ctx.Request);
+        var sets = new List<string>(); var unsets = new List<string>();
+        var ms = Regex.Match(body, "\"set\"\\s*:\\s*\\{([^}]*)\\}");
+        if (ms.Success)
+        {
+            var pairs = Regex.Matches(ms.Groups[1].Value, "\"([^\"]+)\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+            foreach (Match m in pairs)
+                sets.Add(m.Groups[1].Value + "=" + JsonUnescape(m.Groups[2].Value));
+        }
+        var mu = Regex.Match(body, "\"unset\"\\s*:\\s*\\[([^\\]]*)\\]");
+        if (mu.Success)
+        {
+            foreach (Match m in Regex.Matches(mu.Groups[1].Value, "\"([^\"]+)\""))
+                unsets.Add(m.Groups[1].Value);
+        }
+        if (sets.Count == 0 && unsets.Count == 0)
+        {
+            Respond(ctx, 400, "{\"ok\":false,\"error\":\"body 需要 {\\\"set\\\":{\\\"key\\\":\\\"value\\\"},\\\"unset\\\":[\\\"key\\\"]} 且至少一项\"}");
+            return;
+        }
+        var args = WithConfig(new List<string>(new string[] { "--ops", "config-set" }));
+        foreach (string s in sets) { args.Add("--ops-set"); args.Add(s); }
+        foreach (string s in unsets) { args.Add("--ops-unset"); args.Add(s); }
+        args.Add("--ops-json");
+        int exit; string o, r;
+        RunToolList(Path.Combine(Root, "stream-server.exe"), args, 15000, out exit, out o, out r);
+        Audit("config/set", ctx, exit == 0 ? "ok" : "failed", "set=" + string.Join(",", sets.ToArray()) + " unset=" + string.Join(",", unsets.ToArray()));
+        Respond(ctx, exit == 0 ? 200 : 400, ToolResultJson(exit == 0, exit, o, r, null));
+    }
+
+    static List<string> LogFiles()
+    {
+        var names = new List<string>();
+        try
+        {
+            string dir = LogsDir;
+            if (Directory.Exists(dir))
+                foreach (string f in Directory.GetFiles(dir, "*.log"))
+                    names.Add(Path.GetFileName(f));
+        }
+        catch (Exception) { }
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+        return names;
+    }
+
+    static string PickLogName(HttpListenerContext ctx)
+    {
+        string name = ctx.Request.QueryString["name"];
+        if (string.IsNullOrEmpty(name)) return "";
+        name = Path.GetFileName(name);
+        foreach (string n in LogFiles()) if (n.Equals(name, StringComparison.OrdinalIgnoreCase)) return n;
+        return "";
+    }
+
+    static string ReadTail(string path, int lines)
+    {
+        if (lines <= 0) lines = 200;
+        if (lines > 5000) lines = 5000;
+        var all = File.ReadAllLines(path, Encoding.UTF8);
+        int start = Math.Max(0, all.Length - lines);
+        var sb = new StringBuilder();
+        for (int i = start; i < all.Length; i++) { if (i > start) sb.Append("\n"); sb.Append(all[i]); }
+        return sb.ToString();
+    }
+
+    static void AdminLogs(HttpListenerContext ctx)
+    {
+        var files = LogFiles();
+        string name = PickLogName(ctx);
+        int lines = IntOr(ctx.Request.QueryString["lines"], 200);
+        string text = "";
+        string err = "";
+        if (name.Length > 0)
+        {
+            try { text = ReadTail(Path.Combine(LogsDir, name), lines); }
+            catch (Exception ex) { err = ex.Message; }
+        }
+        var arr = new StringBuilder("[");
+        for (int i = 0; i < files.Count; i++) { if (i > 0) arr.Append(","); arr.Append(JsonStr(files[i])); }
+        arr.Append("]");
+        Respond(ctx, 200, "{\"ok\":true,\"files\":" + arr.ToString() + ",\"name\":" + JsonStr(name)
+            + ",\"text\":" + JsonStr(text) + ",\"error\":" + JsonStr(err) + "}");
+    }
+
+    static void AdminLogDownload(HttpListenerContext ctx)
+    {
+        string name = PickLogName(ctx);
+        if (name.Length == 0) { Respond(ctx, 404, "{\"ok\":false,\"error\":\"log not found\"}"); return; }
+        AdminDownload(ctx, Path.Combine(LogsDir, name), name);
+    }
+
+    static void AdminDownload(HttpListenerContext ctx, string path, string fileName)
+    {
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "application/octet-stream";
+            ctx.Response.AddHeader("Content-Disposition", "attachment; filename=\"" + fileName.Replace("\"", "") + "\"");
+            ctx.Response.ContentLength64 = bytes.Length;
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+            ctx.Response.OutputStream.Close();
+        }
+        catch (Exception ex) { Respond(ctx, 404, "{\"ok\":false,\"error\":" + JsonStr(ex.Message) + "}"); }
+    }
+
+    static void AdminDiagnose(HttpListenerContext ctx)
+    {
+        int exit; string o, r;
+        // 实测完整取证约 45 秒（WMI/窗口/进程枚举），30 秒会必然超时被杀。
+        RunToolList(Path.Combine(Root, "stream-server.exe"), new List<string>(new string[] { "--diagnose" }), 120000, out exit, out o, out r);
+        string facts = Path.Combine(DiagnosticsDir, "cloud-stream-facts.txt");
+        string text = File.Exists(facts) ? File.ReadAllText(facts, Encoding.UTF8) : "";
+        Audit("diagnose", ctx, "ok", "exit=" + exit);
+        Respond(ctx, 200, "{\"ok\":true,\"exit\":" + exit + ",\"factsPath\":" + JsonStr(facts)
+            + ",\"text\":" + JsonStr(text) + ",\"stdout\":" + JsonStr(o) + ",\"stderr\":" + JsonStr(r) + "}");
+    }
+
+    static void AdminDiagnoseDownload(HttpListenerContext ctx)
+    {
+        string facts = Path.Combine(DiagnosticsDir, "cloud-stream-facts.txt");
+        if (!File.Exists(facts)) { Respond(ctx, 404, "{\"ok\":false,\"error\":\"cloud-stream-facts.txt 不存在，请先执行诊断\"}"); return; }
+        AdminDownload(ctx, facts, "cloud-stream-facts.txt");
+    }
+
+    static void AdminUpdate(HttpListenerContext ctx, string verb)
+    {
+        var args = WithConfig(new List<string>(new string[] { "--update", verb, "--update-json" }));
+        int exit; string o, r;
+        RunToolList(Path.Combine(Root, "stream-server.exe"), args, verb == "apply" ? 60000 : 20000, out exit, out o, out r);
+        if (verb == "apply") Audit("update/apply", ctx, exit == 0 ? "ok" : "failed", "exit=" + exit);
+        Respond(ctx, 200, ToolResultJson(exit == 0, exit, o, r, null));
+    }
+
+    static void AdminBindingStatus(HttpListenerContext ctx)
+    {
+        string raw = "";
+        try { raw = StreamCall("control/binding/status", null); }
+        catch (Exception ex)
+        {
+            string f = Path.Combine(StateDir, "binding.json");
+            if (File.Exists(f)) raw = "{\"ok\":true,\"source\":\"file\",\"binding\":" + RedactBinding(File.ReadAllText(f)) + "}";
+            else raw = "{\"ok\":false,\"error\":" + JsonStr(ex.Message) + "}";
+        }
+        Respond(ctx, 200, raw);
+    }
+
+    static void AdminUnbind(HttpListenerContext ctx)
+    {
+        try
+        {
+            string raw = StreamCall("control/binding/unbind", "{}");
+            Audit("binding/unbind", ctx, "ok", "");
+            Respond(ctx, 200, raw);
+        }
+        catch (Exception ex)
+        {
+            Audit("binding/unbind", ctx, "failed", ex.Message);
+            Respond(ctx, 409, "{\"ok\":false,\"error\":" + JsonStr("解绑失败（stream-server 未运行或拒绝）：" + ex.Message) + "}");
+        }
+    }
+
+    static void AdminAudit(HttpListenerContext ctx)
+    {
+        string text = "";
+        string f = Path.Combine(LogsDir, "agent-audit.log");
+        try { if (File.Exists(f)) text = ReadTail(f, 200); } catch (Exception) { }
+        Respond(ctx, 200, "{\"ok\":true,\"text\":" + JsonStr(text) + "}");
+    }
+
+    static void AdminEnvClear(HttpListenerContext ctx)
+    {
+        string body = Body(ctx.Request);
+        if (Field(body, "confirm") != "CLEAR")
+        {
+            Respond(ctx, 400, "{\"ok\":false,\"error\":\"需要 {\\\"confirm\\\":\\\"CLEAR\\\"}\"}");
+            return;
+        }
+        int removed = 0;
+        try
+        {
+            string saves = Path.Combine(GamesRoot, "saves");
+            if (Directory.Exists(saves))
+                foreach (string d in Directory.GetDirectories(saves))
+                {
+                    if (Path.GetFileName(d) == "default") continue;
+                    try { DeleteTree(d); removed++; } catch (Exception) { }
+                }
+            string inst = Path.Combine(GamesRoot, "instances");
+            if (Directory.Exists(inst))
+                foreach (string f in Directory.GetFiles(inst, "*.json"))
+                {
+                    if (Path.GetFileNameWithoutExtension(f) == InstanceId) continue;
+                    try { File.Delete(f); removed++; } catch (Exception) { }
+                }
+            string sf = SessionFile;
+            if (File.Exists(sf)) { File.Delete(sf); removed++; }
+            CurrentSession = ""; Player = "";
+            Audit("env/clear", ctx, "ok", "removed=" + removed);
+            Respond(ctx, 200, "{\"ok\":true,\"removed\":" + removed + "}");
+        }
+        catch (Exception ex)
+        {
+            Audit("env/clear", ctx, "failed", ex.Message);
+            Respond(ctx, 500, "{\"ok\":false,\"error\":" + JsonStr(ex.Message) + "}");
+        }
+    }
+
+    // ===== 同端口 HTTP/HTTPS 前置与证书 =====
+
+    static byte[] PemBlock(string path, out string label)
+    {
+        label = "";
+        string all = File.ReadAllText(path);
+        var m = Regex.Match(all, "-----BEGIN ([A-Z0-9 ]+)-----\\s*([\\s\\S]*?)-----END \\1-----");
+        if (!m.Success) throw new Exception("PEM 块不存在：" + path);
+        label = m.Groups[1].Value.Trim();
+        string b64 = Regex.Replace(m.Groups[2].Value, "\\s+", "");
+        return Convert.FromBase64String(b64);
+    }
+
+    sealed class Der
+    {
+        byte[] buf; int pos; int end;
+        public Der(byte[] b) : this(b, 0, b.Length) { }
+        Der(byte[] b, int s, int e) { buf = b; pos = s; end = e; }
+        void Expect(int tag)
+        {
+            if (pos >= end || buf[pos] != tag) throw new Exception("DER 标签不符");
+            pos++;
+        }
+        int ReadLen()
+        {
+            if (pos >= end) throw new Exception("DER 长度截断");
+            int l = buf[pos++];
+            if ((l & 0x80) != 0)
+            {
+                int n = l & 0x7f; l = 0;
+                for (int i = 0; i < n; i++) { if (pos >= end) throw new Exception("DER 长度截断"); l = (l << 8) | buf[pos++]; }
+            }
+            return l;
+        }
+        public Der ReadSeq()
+        {
+            Expect(0x30); int l = ReadLen();
+            if (pos + l > end) throw new Exception("DER 序列截断");
+            var d = new Der(buf, pos, pos + l); pos += l; return d;
+        }
+        public byte[] ReadInt()
+        {
+            Expect(0x02); int l = ReadLen();
+            if (pos + l > end) throw new Exception("DER 整数截断");
+            int off = pos; pos += l;
+            int len = l;
+            while (len > 1 && buf[off] == 0) { off++; len--; }
+            byte[] r = new byte[len]; Array.Copy(buf, off, r, 0, len); return r;
+        }
+        public byte[] ReadOctet()
+        {
+            Expect(0x04); int l = ReadLen();
+            if (pos + l > end) throw new Exception("DER OCTET 截断");
+            byte[] r = new byte[l]; Array.Copy(buf, pos, r, 0, l); pos += l; return r;
+        }
+        public void SkipSeq()
+        {
+            Expect(0x30); int l = ReadLen(); pos += l;
+        }
+    }
+
+    static RSAParameters ParsePrivateKey(string keyPem)
+    {
+        string label = "";
+        byte[] der = PemBlock(keyPem, out label);
+        byte[] pkcs1;
+        if (label == "RSA PRIVATE KEY") pkcs1 = der;
+        else
+        {
+            var outer = new Der(der).ReadSeq();
+            outer.ReadInt();       // version
+            outer.SkipSeq();       // AlgorithmIdentifier
+            pkcs1 = outer.ReadOctet();
+        }
+        var k = new Der(pkcs1).ReadSeq();
+        k.ReadInt(); // version
+        RSAParameters p = new RSAParameters();
+        p.Modulus = k.ReadInt();
+        p.Exponent = k.ReadInt();
+        p.D = k.ReadInt();
+        p.P = k.ReadInt();
+        p.Q = k.ReadInt();
+        p.DP = k.ReadInt();
+        p.DQ = k.ReadInt();
+        p.InverseQ = k.ReadInt();
+        return p;
+    }
+
+    static X509Certificate2 AgentCert()
+    {
+        lock (CertLock)
+        {
+            if (_agentCert != null) return _agentCert;
+            try
+            {
+                string cp = string.IsNullOrEmpty(TlsCertPath) ? Path.Combine(ConfigDir, "cert.pem") : TlsCertPath;
+                string kp = string.IsNullOrEmpty(TlsKeyPath) ? Path.Combine(ConfigDir, "key.pem") : TlsKeyPath;
+                if (!Path.IsPathRooted(cp)) cp = Path.Combine(Root, cp);
+                if (!Path.IsPathRooted(kp)) kp = Path.Combine(Root, kp);
+                if (!File.Exists(cp) || !File.Exists(kp)) return null;
+                string label;
+                byte[] certDer = PemBlock(cp, out label);
+                RSAParameters rp = ParsePrivateKey(kp);
+                var csp = new CspParameters();
+                csp.KeyContainerName = "CloudSessionAgentTls-" + Math.Abs(Root.ToLowerInvariant().GetHashCode());
+                var rsa = new RSACryptoServiceProvider(csp);
+                rsa.PersistKeyInCsp = true;
+                rsa.ImportParameters(rp);
+                var cert = new X509Certificate2(certDer);
+                cert.PrivateKey = rsa;
+                // 直接挂 RSACryptoServiceProvider 时 Schannel 可能报“没有识别提供给
+                // 安全包的凭证”；过一遍 PFX 重新导入会得到 SslStream 认可的 KeySet。
+                byte[] pfx = cert.Export(X509ContentType.Pfx, "cloud-agent");
+                _agentCert = new X509Certificate2(pfx, "cloud-agent",
+                    X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable | X509KeyStorageFlags.PersistKeySet);
+                Say("agent TLS 使用证书 " + cp);
+                return _agentCert;
+            }
+            catch (Exception ex)
+            {
+                Say("加载 TLS 证书失败（HTTPS 暂不可用，HTTP 仍可）：" + ex.Message);
+                return null;
+            }
+        }
+    }
+
+    static void CopyPump(Stream src, Stream dst)
+    {
+        byte[] buf = new byte[32768];
+        try
+        {
+            while (true)
+            {
+                int n = src.Read(buf, 0, buf.Length);
+                if (n <= 0) break;
+                dst.Write(buf, 0, n);
+                dst.Flush();
+            }
+        }
+        catch (Exception) { }
+        try { dst.Close(); } catch (Exception) { }
+        try { src.Close(); } catch (Exception) { }
+    }
+
+    static void ProxyConn(TcpClient client, int internalPort)
+    {
+        TcpClient backend = null;
+        Stream front = null;
+        try
+        {
+            client.NoDelay = true;
+            byte[] peek = new byte[1];
+            int n = client.Client.Receive(peek, 1, SocketFlags.Peek);
+            if (n <= 0) { client.Close(); return; }
+            Stream cs = client.GetStream();
+            if (peek[0] == 0x16)
+            {
+                var cert = AgentCert();
+                if (cert == null) { client.Close(); return; }
+                var ssl = new SslStream(cs, false);
+                try { ssl.AuthenticateAsServer(cert, false, SslProtocols.Tls12 | SslProtocols.Tls11, false); }
+                catch (Exception ex) { Say("TLS handshake failed: " + ex.Message); throw; }
+                front = ssl;
+            }
+            else front = cs;
+            backend = new TcpClient();
+            backend.NoDelay = true;
+            backend.Connect(IPAddress.Loopback, internalPort);
+            Stream bs = backend.GetStream();
+            Stream fs = front;
+            Thread up = new Thread(delegate() { CopyPump(fs, bs); });
+            up.IsBackground = true;
+            up.Start();
+            CopyPump(bs, fs);
+        }
+        catch (Exception) { }
+        finally
+        {
+            try { if (front != null) front.Close(); } catch (Exception) { }
+            try { client.Close(); } catch (Exception) { }
+            try { if (backend != null) backend.Close(); } catch (Exception) { }
+        }
+    }
+
+    static void StartTcpFront(int port, int internalPort)
+    {
+        var tl = new TcpListener(IPAddress.Any, port);
+        tl.Start();
+        var th = new Thread(delegate()
+        {
+            while (true)
+            {
+                try
+                {
+                    TcpClient c = tl.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(delegate { ProxyConn(c, internalPort); });
+                }
+                catch (Exception) { Thread.Sleep(50); }
+            }
+        });
+        th.IsBackground = true;
+        th.Start();
+        FrontMode = true;
+    }
+
+    const string AdminHtml = @"<!DOCTYPE html>
+<html lang=""zh-CN""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">
+<title>云机维护控制台</title>
+<style>
+body{font-family:Segoe UI,Microsoft YaHei,sans-serif;margin:0;background:#f3f5f8;color:#1f2937}
+header{background:#111827;color:#fff;padding:16px 24px;display:flex;justify-content:space-between;align-items:center}
+main{max-width:1100px;margin:20px auto;padding:0 16px;display:grid;gap:16px}
+.card{background:#fff;border-radius:10px;padding:16px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+h2{margin:0 0 10px;font-size:16px} button{border:0;border-radius:6px;padding:8px 12px;margin:2px;cursor:pointer;background:#2563eb;color:#fff}
+button.warn{background:#dc2626} button.gray{background:#6b7280} button:disabled{opacity:.5;cursor:default}
+textarea{width:100%;height:220px;font-family:Consolas,monospace;font-size:12px;box-sizing:border-box;border:1px solid #d1d5db;border-radius:6px;padding:8px}
+select,input{padding:7px;border:1px solid #d1d5db;border-radius:6px} pre{background:#0f172a;color:#d1e7ff;padding:12px;border-radius:8px;overflow:auto;max-height:360px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center} .muted{color:#6b7280;font-size:13px}
+#login{max-width:420px;margin:80px auto;background:#fff;padding:24px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.15)}
+.hidden{display:none}
+</style></head><body>
+<header><b>云机维护控制台</b><span id=""who"" class=""muted"" style=""color:#cbd5e1"">加载中…</span></header>
+<div id=""login"" class=""hidden""><h2>需要访问令牌</h2><p class=""muted"">这台云机已绑定或配置了 auth_token。请输入令牌（也可直接打开 /admin?token=令牌）。</p>
+<div class=""row""><input id=""tok"" type=""password"" placeholder=""令牌"" style=""flex:1""><button onclick=""login()"">进入</button></div><p id=""lerr"" class=""muted"" style=""color:#dc2626""></p></div>
+<main id=""app"" class=""hidden"">
+<section class=""card""><h2>概览</h2><div class=""row""><button onclick=""loadOverview()"">刷新</button><button onclick=""act('service','start')"">启动 stream-server</button><button class=""gray"" onclick=""act('service','stop')"">停止 stream-server</button><button class=""gray"" onclick=""act('service','restart')"">重启 stream-server</button><button class=""warn"" onclick=""unbind()"">解绑</button><button class=""warn"" onclick=""clearEnv()"">清理运行环境</button></div><pre id=""overview""></pre></section>
+<section class=""card""><h2>配置（stream-config.toml）</h2><div class=""row""><button onclick=""loadConfig()"">读取配置(JSON)</button></div><pre id=""cfgview""></pre><p class=""muted"">修改：每行 key=value（留空值表示删除该行）；保存后需重启服务生效。</p><textarea id=""cfgedit"" placeholder=""fps=30&#10;game_instance=default""></textarea><div class=""row""><button onclick=""saveConfig()"">保存配置</button></div><pre id=""cfgres""></pre></section>
+<section class=""card""><h2>日志</h2><div class=""row""><select id=""logn""></select><button onclick=""loadLog()"">查看尾部</button><button onclick=""downloadLog()"">下载</button></div><pre id=""logtext""></pre></section>
+<section class=""card""><h2>诊断 / 更新 / 审计</h2><div class=""row""><button onclick=""diagnose()"">生成诊断</button><button class=""gray"" onclick=""updateCheck()"">检查更新</button><button class=""warn"" onclick=""updateApply()"">应用更新</button><button class=""gray"" onclick=""loadAudit()"">查看审计</button></div><pre id=""diagtext""></pre></section>
+</main>
+<script>
+function $(id){return document.getElementById(id)}
+function hdr(){var t=decodeURIComponent((document.cookie.match(/(?:^|; )selkies_token=([^;]+)/)||[])[1]||'');return t?{'Authorization':'Bearer '+t}:{}}
+function req(method,url,body){var o={method:method,headers:Object.assign({'Content-Type':'application/json'},hdr())};if(body)o.body=body;return fetch(url,o).then(function(r){return r.text().then(function(t){var j=null;try{j=JSON.parse(t)}catch(e){}if(!r.ok)throw new Error((j&&j.error)||t||('HTTP '+r.status));return j||{text:t}})})}
+function show(id,obj){$(id).textContent=typeof obj==='string'?obj:JSON.stringify(obj,null,2)}
+function login(){var t=$('tok').value.trim();if(!t)return;req('POST','/admin/api/login',JSON.stringify({token:t})).then(function(){location.reload()}).catch(function(e){$('lerr').textContent=e.message})}
+$('tok')&&$('tok').addEventListener('keydown',function(e){if(e.key==='Enter')login()});
+function loadOverview(){req('GET','/admin/api/overview').then(function(o){show('overview',o);$('who').textContent='agent '+(o.agent&&o.agent.version||'')+' · 端口 '+(o.agent&&o.agent.port||'');if(o.agent&&o.agent.streamPort&&!$('logn').options.length)loadLogs()}).catch(function(e){show('overview','加载失败：'+e.message)})}
+function loadLogs(){req('GET','/admin/api/logs').then(function(o){var s=$('logn');s.innerHTML='';(o.files||[]).forEach(function(n){var op=document.createElement('option');op.value=n;op.textContent=n;s.appendChild(op)})}).catch(function(e){})}
+function act(kind,action){if(action==='stop'||action==='restart'){if(!confirm('确认对 stream-server 执行 '+action+'？'))return}show('diagtext','执行中…');req('POST','/admin/api/service',JSON.stringify({action:action})).then(function(o){show('diagtext',o);setTimeout(loadOverview,800)}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function loadConfig(){req('GET','/admin/api/config').then(function(o){show('cfgview',o.data||o);if(o.data)show('cfgres','')}).catch(function(e){show('cfgview','失败：'+e.message)})}
+function saveConfig(){var lines=$('cfgedit').value.split(/\r?\n/),set={},unset=[];lines.forEach(function(l){if(!l.trim())return;var i=l.indexOf('=');if(i<0)return;var k=l.slice(0,i).trim(),v=l.slice(i+1).trim();if(v==='')unset.push(k);else set[k]=v});req('POST','/admin/api/config',JSON.stringify({set:set,unset:unset})).then(function(o){show('cfgres',o);loadConfig()}).catch(function(e){show('cfgres','失败：'+e.message)})}
+function loadLog(){var n=$('logn').value;if(!n)return;req('GET','/admin/api/logs?lines=300&name='+encodeURIComponent(n)).then(function(o){show('logtext',o.text||o.error||'')}).catch(function(e){show('logtext','失败：'+e.message)})}
+function downloadLog(){var n=$('logn').value;if(n)window.open('/admin/api/logs/download?name='+encodeURIComponent(n),'_blank')}
+function diagnose(){show('diagtext','诊断中…');req('POST','/admin/api/diagnose').then(function(o){show('diagtext',o.text||o)}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function updateCheck(){show('diagtext','检查中…');req('GET','/admin/api/update/check').then(function(o){show('diagtext',o)}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function updateApply(){if(!confirm('确认应用更新？服务会重启。'))return;show('diagtext','应用中…');req('POST','/admin/api/update/apply').then(function(o){show('diagtext',o)}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function loadAudit(){req('GET','/admin/api/audit').then(function(o){show('diagtext',o.text||'')}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function unbind(){if(!confirm('确认解绑这台云机？解绑后维护面与串流入口会重新开放。'))return;req('POST','/admin/api/binding/unbind',JSON.stringify({confirm:'UNBIND'})).then(function(o){show('diagtext',o);loadOverview()}).catch(function(e){show('diagtext','失败：'+e.message)})}
+function clearEnv(){if(!confirm('确认清理运行环境（会话存档、非当前实例、runtime/session）？客户端与 Java 资源保留。'))return;req('POST','/admin/api/env/clear',JSON.stringify({confirm:'CLEAR'})).then(function(o){show('diagtext',o);loadOverview()}).catch(function(e){show('diagtext','失败：'+e.message)})}
+req('GET','/admin/api/meta').then(function(m){if(m.auth_required&&!m.authenticated){$('login').classList.remove('hidden')}else{$('app').classList.remove('hidden');loadOverview()} $('who').textContent=(m.bound?'已绑定':'未绑定')+(m.auth_required?' · 需要令牌':' · 开放访问')}).catch(function(e){$('login').classList.remove('hidden');$('lerr').textContent='无法连接 agent：'+e.message});
+</script></body></html>";
 }

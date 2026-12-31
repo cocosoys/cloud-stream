@@ -1090,12 +1090,11 @@ unsafe extern "system" fn config_wndproc(
                 }
                 BTN_CFG_RAW => {
                     // 逃生口：表单只覆盖常见的那十几项，证书、鉴权这些还得开原文。
-                    let cfg = run_root().join("stream-config.toml");
-                    let path = if cfg.exists() {
-                        cfg
-                    } else {
-                        run_root().join("config.toml")
-                    };
+                    let cfg = run_root()
+                        .join("resources")
+                        .join("config")
+                        .join("stream-config.toml");
+                    let path = cfg;
                     let verb = wide("open");
                     let file = wide("notepad.exe");
                     let args = wide(&format!("\"{}\"", path.display()));

@@ -494,12 +494,8 @@ impl Default for Config {
         Self {
             host: "0.0.0.0".to_owned(),
             port: 8080,
-            // Relative on purpose: the runtime directory is wherever the deploy
-            // bundle was unpacked, and the launcher `cd`s into it before starting
-            // this process. A baked `C:\dev\selkies-web` would make the binary
-            // serve a 404-less empty root on any machine that keeps the bundle
-            // somewhere else — the kind of failure that looks like a broken build.
-            dist: PathBuf::from("selkies-web"),
+            // 新目录布局下的默认前端目录；安装后的 `--run` 会显式传入绝对路径。
+            dist: PathBuf::from(crate::layout::WEB_DIST_DIR),
             app_name: "webrtc".to_owned(),
             // #117: WebSockets is the first load now. It needs one TCP port
             // (the one already serving the page) instead of a UDP range, so a
@@ -519,18 +515,11 @@ impl Default for Config {
             bitrate_kbps: 2500,
             tls_cert: None,
             tls_key: None,
-            // Stage1 decision (design 9.2 #5): file log lands under logs\ relative
-            // to the working directory; rotation is deferred to stage4 serviceization.
-            //
-            // Linux 必须用正斜杠：`logs\stream-server.log` 在 POSIX 里是一个**文件名**
-            // 里带反斜杠的路径（反斜杠不是分隔符），`Path::parent()` 返回空串因此
-            // 不会建目录，flexi_logger 的 `start()` 直接失败成
-            // "Log cannot be written, e.g. because the configured output directory
-            // is not accessible" —— 服务端在 Linux 上根本起不来。
+            // 新布局统一落在 resources\logs\；安装后的 `--run` 同样显式传绝对路径。
             #[cfg(windows)]
-            log_file: Some(PathBuf::from(r"logs\stream-server.log")),
+            log_file: Some(PathBuf::from(r"resources\logs\stream-server.log")),
             #[cfg(not(windows))]
-            log_file: Some(PathBuf::from("logs/stream-server.log")),
+            log_file: Some(PathBuf::from("resources/logs/stream-server.log")),
             no_hdr: false,
             restore_mic: false,
             print_config: None,
@@ -664,30 +653,8 @@ impl Config {
             }
         }
 
-        // 口令的老位置：`auth-token.txt`。
-        //
-        // 它排在配置文件**之前**（后面 `file.apply` 会覆盖它），也就是优先级
-        // 最低的一层。2026-11 之前这文件是唯一的来源，由 `--run` 读出来拼成
-        // `--auth-token`；那样做的后果是命令行压过配置文件 —— 有人在界面上
-        // 改了口令、重启却没生效，而任何日志里都看不出来为什么。
-        //
-        // 现在反过来：配置文件里的 `auth_token` 赢，txt 只在配置没写这一项时
-        // 兜底。老机器升级上来行为不变，界面一设就以界面为准。
-        if let Some(dir) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-        {
-            if let Some(legacy) = crate::configfile::read_legacy_token(&dir) {
-                cfg.auth_token = Some(legacy);
-            }
-        }
-
         let from_default_location = explicit.is_none();
-        // `resolve` 而不是 `default_path`：整包分发里那份叫 `stream-config.toml`，
-        // 而 `default_path` 只认 `config.toml`。用后者的话，**不带任何参数**双击
-        // exe（或计划任务漏了 `--run`）会读不到配置、静默跑在 1080p30 默认值上
-        // —— 一个"看起来正常、实际忽略了每一处调整"的故障。`--run` 与 `--ops`
-        // 用的是同一份判断，三处合一。
+        // 新布局只有一份默认配置：<安装根>/resources/config/stream-config.toml。
         if let Some(path) = explicit.or_else(|| crate::configfile::resolve(None)) {
             // 显式 `--config` 是"我说了有这么一份"，找不到就是错；默认位置只是
             // 顺手看一眼，不存在属于常态。
@@ -1115,11 +1082,11 @@ mod tests {
     /// anywhere, and the launcher already `cd`s into the unpacked directory, so
     /// a bare relative name is the one form that is correct everywhere.
     #[test]
-    fn the_default_dist_is_relative_to_the_working_directory() {
+    fn the_default_dist_matches_the_resources_layout() {
         let dist = parse(&[]).dist;
-        assert_eq!(dist, PathBuf::from("selkies-web"));
-        assert!(!dist.is_absolute(), "dist default must not be absolute");
-        assert_eq!(dist.components().count(), 1, "no parent hops either");
+        assert_eq!(dist, PathBuf::from(crate::layout::WEB_DIST_DIR));
+        assert!(!dist.is_absolute(), "dist default must stay install-root relative");
+        assert_eq!(dist.components().count(), 3);
     }
 
     #[test]

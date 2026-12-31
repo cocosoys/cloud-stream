@@ -47,8 +47,13 @@ const RETRIES: usize = 3;
 const BACKOFF: Duration = Duration::from_secs(2);
 
 /// outbox 落盘：body 与 rev 分两个文件存（格式自写，读回来不依赖 JSON 解析）。
-const OUTBOX_BODY_FILE: &str = "state/report-outbox.json";
-const OUTBOX_REV_FILE: &str = "state/report-outbox.rev";
+const OUTBOX_BODY_NAME: &str = "report-outbox.json";
+const OUTBOX_REV_NAME: &str = "report-outbox.rev";
+
+fn outbox_path(name: &str) -> std::path::PathBuf {
+    let root = crate::run::root().unwrap_or_else(|| std::path::PathBuf::from("."));
+    crate::layout::at(&root, crate::layout::STATE_DIR).join(name)
+}
 
 struct Outbox {
     rev: u64,
@@ -62,11 +67,11 @@ fn outbox() -> &'static Mutex<Outbox> {
 }
 
 fn load_outbox() -> Outbox {
-    let rev = std::fs::read_to_string(OUTBOX_REV_FILE)
+    let rev = std::fs::read_to_string(outbox_path(OUTBOX_REV_NAME))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
-    let body = std::fs::read_to_string(OUTBOX_BODY_FILE).unwrap_or_default();
+    let body = std::fs::read_to_string(outbox_path(OUTBOX_BODY_NAME)).unwrap_or_default();
     Outbox { rev, body }
 }
 
@@ -75,11 +80,13 @@ pub fn publish(body: String) -> u64 {
     let mut guard = outbox().lock().unwrap_or_else(|e| e.into_inner());
     guard.rev = guard.rev.saturating_add(1);
     guard.body = body;
-    if let Some(dir) = std::path::Path::new(OUTBOX_BODY_FILE).parent() {
+    let body_path = outbox_path(OUTBOX_BODY_NAME);
+    let rev_path = outbox_path(OUTBOX_REV_NAME);
+    if let Some(dir) = body_path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(OUTBOX_BODY_FILE, &guard.body);
-    let _ = std::fs::write(OUTBOX_REV_FILE, guard.rev.to_string());
+    let _ = std::fs::write(&body_path, &guard.body);
+    let _ = std::fs::write(&rev_path, guard.rev.to_string());
     guard.rev
 }
 

@@ -29,8 +29,8 @@
 //! # 端口不在这里猜
 //!
 //! 防火墙要放行哪个 TCP 端口、哪个 UDP 区间，问 `stream-server.exe
-//! --print-config json`。它自己读过配置文件（`configfile::resolve` 那三层：
-//! `--config` → `config.toml` → `stream-config.toml` → 默认值），在这里再抄一份
+//! --print-config json`。它自己读过配置文件（`configfile::resolve`：`--config`
+//! 或固定新布局 `resources\config\stream-config.toml`，再叠默认值），在这里再抄一份
 //! 解析就是第二套判断 —— 而 `open-inbound.cmd` 里"40000-40049 必须和配置默认值
 //! 保持同步"那句注释，正是第二套判断迟早分叉的自白。
 //!
@@ -64,7 +64,34 @@ pub const TASK_NAME: &str = "MCStreamSrv";
 pub const TASK_AGENT_NAME: &str = "MCStreamAgent";
 /// agent 的 HTTP 端口；WebGame 的“下发更新”打这个口。
 pub const AGENT_PORT: u16 = 8090;
-const AGENT_EXE_REL: &str = "tools/agent/cloud-session-agent.exe";
+/// 云游戏会话代理与主程序一起放在安装根。
+const AGENT_EXE_REL: &str = "cloud-session-agent.exe";
+const CONFIG_REL: &str = "resources/config/stream-config.toml";
+const LOGS_REL: &str = "resources/logs";
+const SCRIPTS_REL: &str = "resources/state/scripts";
+
+/// 旧布局的标志路径。检测到任意一个就要求先卸载旧版本，不做自动迁移。
+const LEGACY_LAYOUT: &[&str] = &[
+    "selkies-web",
+    "games",
+    "tools",
+    "logs",
+    "state",
+    "scripts",
+    "stream-config.toml",
+    "config.toml",
+    "cert.pem",
+    "key.pem",
+    "cloud-stream-facts.txt",
+];
+
+fn has_legacy_layout(root: &Path) -> bool {
+    LEGACY_LAYOUT.iter().any(|rel| under(root, rel).exists())
+}
+
+fn under(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(root.to_path_buf(), |p, part| p.join(part))
+}
 
 
 /// 防火墙规则名。前三条沿用 `open-inbound.cmd` 的拼写：老机器上已经存在的规则
@@ -299,6 +326,17 @@ fn unpack(opts: &Opts) -> i32 {
         return 2;
     };
 
+    if has_legacy_layout(&target) {
+        let text = format!(
+            "检测到目标目录里存在旧版 cloud-stream 目录布局：\n{}\n\n\
+             当前版本只支持新布局（resources\\...），不做旧安装迁移，也不会新旧路径双读。\n\
+             请先卸载旧版本，再重新运行安装器。",
+            target.display()
+        );
+        dialog(&text, "需要先卸载旧版本", MB_ICONERROR);
+        return 4;
+    }
+
     if !opts.yes {
         let text = format!(
             "把 cloud-stream 装到：\n{}\n\n\
@@ -436,6 +474,9 @@ fn finish(opts: &Opts) -> i32 {
         return 3;
     }
 
+    // 三个外壳（Inno / MSI / 内嵌包）可能只拷带文件的目录，空目录在这里统一补齐。
+    crate::pack::ensure_layout_dirs(&target);
+
     // 端口与 ICE 区间问服务端自己 —— 见模块头部。
     let eff = effective_config(&exe);
     report.note(&format!(
@@ -521,7 +562,7 @@ fn finish(opts: &Opts) -> i32 {
                     .path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "（没写下来）".to_owned()),
-                target.join("logs").join("watchdog.log").display()
+                under(&target, LOGS_REL).join("watchdog.log").display()
             ),
             "安装",
             MB_ICONERROR,
@@ -542,7 +583,7 @@ fn finish(opts: &Opts) -> i32 {
             agent.display()
         ));
     } else {
-        let cfg = target.join("stream-config.toml");
+        let cfg = under(&target, CONFIG_REL);
         open_agent_inbound(account.as_deref(), &report);
         let args = format!("--config=\"{}\"", cfg.display());
         match register_task(
@@ -567,7 +608,7 @@ fn finish(opts: &Opts) -> i32 {
                 } else {
                     report.note(&format!(
                         "  [warn] agent {AGENT_PORT} 未应答；看 {}",
-                        target.join("logs").join("agent.log").display()
+                        under(&target, LOGS_REL).join("agent.log").display()
                     ));
                 }
             }
@@ -902,10 +943,9 @@ fn open_agent_inbound(account: Option<&str>, report: &Report) {
 /// （.130 真机截图可见），所以换成了 wscript。
 const WSCRIPT: &str = r"C:\Windows\System32\wscript.exe";
 
-/// wrapper 落在 `<root>\scripts\run-<task>.vbs`（task 名全小写，避免大小写混用）。
+/// wrapper 落在 `<root>\resources\state\scripts\run-<task>.vbs`（task 名全小写）。
 fn wrapper_path(root: &Path, task: &str) -> std::path::PathBuf {
-    root.join("scripts")
-        .join(format!("run-{}.vbs", task.to_ascii_lowercase()))
+    under(root, SCRIPTS_REL).join(format!("run-{}.vbs", task.to_ascii_lowercase()))
 }
 
 /// 生成"无窗口启动"的 VBScript wrapper。
@@ -1263,7 +1303,7 @@ fn run_selfcheck(target: &Path, report: &Report) {
         report.note(&format!("  [warn] 包内没有 {}，跳过自检", exe.display()));
         return;
     }
-    let cfg = target.join("stream-config.toml");
+    let cfg = under(target, CONFIG_REL);
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--selfcheck").arg(format!("--config={}", cfg.display()));
     cmd.creation_flags(CREATE_NO_WINDOW);

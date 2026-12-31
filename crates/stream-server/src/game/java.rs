@@ -22,8 +22,8 @@
 //! * **显式 `java.path` 永远优先，哪怕版本对不上。** 那是人写的，可能是有意的
 //!   （自编译的 JRE、带 agent 的定制运行时）。这种情况只警告，不拦。
 //!
-//! 候选顺序见 [`Origin`]：随部署走的 `runtime\jre` 在最前 —— 它跟着包走，
-//! 换一台机器不该换结论。
+//! 候选顺序见 [`Origin`]：云机资源目录 `resources\game\minecraft\java` 在最前 ——
+//! 它跟着安装包与 ERP 下发走，换一台机器不该换结论。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ fn vendor_roots() -> &'static [&'static str] {
 /// 候选 JRE 的来源。数值越小优先级越高。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// `games\runtime\jre\` 下随部署放置的运行时。
+    /// `resources\game\minecraft\java\` 下由 ERP 下发/安装的运行时。
     Vendored,
     /// 环境变量 `JAVA_HOME`。
     JavaHome,
@@ -131,10 +131,10 @@ pub fn select(
             "找不到任何 JRE；扫过 {}。把 JRE 放进 {} 下（任一子目录，里面要有 bin\\javaw.exe（Linux 上是 bin/java）），\
              或在实例里写 java.path",
             searched_roots(paths, client).join("、"),
-            paths.runtime().join("jre").display()
+            paths.java().display()
         ));
     }
-    let dest = paths.runtime().join("jre");
+    let dest = paths.java();
     let (idx, warning) = pick(&cands, required, &dest)?;
     let c = &cands[idx];
     // `JAVA_HOME` 这类候选的"来源"与来源标签是同一个词，重复一遍只是噪音。
@@ -285,7 +285,7 @@ pub fn discover(paths: &Paths, client: &Path) -> Vec<Candidate> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
     // 1) 随部署走的运行时。这是唯一一个"跟着包走"的位置，所以排在第一。
-    let vendored = paths.runtime().join("jre");
+    let vendored = paths.java();
     for home in walk_homes(&vendored, 3) {
         push(&mut out, &mut seen, home, Origin::Vendored, format!("{}", vendored.display()));
     }
@@ -344,7 +344,7 @@ pub fn discover(paths: &Paths, client: &Path) -> Vec<Candidate> {
 }
 
 fn searched_roots(paths: &Paths, client: &Path) -> Vec<String> {
-    let mut v = vec![paths.runtime().join("jre").display().to_string()];
+    let mut v = vec![paths.java().display().to_string()];
     v.push("JAVA_HOME".to_owned());
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Ok(base) = std::env::var(var) {
@@ -495,7 +495,7 @@ pub fn version_line_major(text: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    const DEST: &str = r"C://games//runtime//jre";
+    const DEST: &str = r"C:\cloud-stream\resources\game\minecraft\java";
 
     fn cand(home: &str, major: Option<u32>, origin: Origin) -> Candidate {
         Candidate {
@@ -552,7 +552,7 @@ mod tests {
     fn vendored_java_wins_over_system() {
         let c = vec![
             cand(r"C:\Program Files\Java\jdk8", Some(8), Origin::Installed),
-            cand(r"C:\games\runtime\jre\8", Some(8), Origin::Vendored),
+            cand(r"C:\cloud-stream\resources\game\minecraft\java\jdk-8", Some(8), Origin::Vendored),
         ];
         let (i, _) = pick(&c, Some(8), Path::new(DEST)).expect("两个都是 8");
         assert_eq!(i, 1, "随部署走的那份优先");

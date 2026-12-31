@@ -17,7 +17,7 @@
 //! ## 目录约定
 //!
 //! ```text
-//! <game_root>\                    默认：exe 旁边的 games\
+//! <game_root>\                    默认：<安装根>\resources\game\minecraft\
 //!   clients\1.12.2-forge\         只读：versions / libraries / assets / mods / config
 //!   saves\default\                可写：--gameDir 指向这里（存档、options.txt、logs）
 //!   instances\1.12.2-forge.json   实例描述，见 [`InstanceSpec`]
@@ -100,7 +100,7 @@ impl Paths {
     /// 三种情况，顺序就是优先级：
     /// 1. `game_root` 是绝对路径 → 原样用（"我就要放在 D:\GameData"）；
     /// 2. `game_root` 是相对路径 → 相对 **exe 所在目录**（不是 cwd，见字段注释）；
-    /// 3. 没配 → `<exe 目录>\games`。
+    /// 3. 没配 → `<安装根>\resources\game\minecraft`。
     pub fn resolve(cfg: &Config) -> Result<Self, String> {
         let base = crate::run::root().ok_or_else(|| {
             "无法确定 exe 所在目录（std::env::current_exe 失败），游戏目录无从推导".to_owned()
@@ -108,7 +108,7 @@ impl Paths {
         let root = match cfg.game_root.as_deref() {
             Some(p) if p.is_absolute() => p.to_path_buf(),
             Some(p) => base.join(p),
-            None => base.join("games"),
+            None => crate::layout::at(&base, crate::layout::GAME_DIR),
         };
         Ok(Self { root })
     }
@@ -124,6 +124,9 @@ impl Paths {
     }
     pub fn runtime(&self) -> PathBuf {
         self.root.join(DIR_RUNTIME)
+    }
+    pub fn java(&self) -> PathBuf {
+        self.root.join("java")
     }
 
     /// 实例文件路径。id 里带路径分隔符或 `..` 一律拒绝：这个值来自网页，
@@ -1536,7 +1539,7 @@ impl InstanceSpec {
     }
 }
 
-/// 一个能直接落盘的最小实例文件（用于 `games\instances\` 的首次生成）。
+/// 一个能直接落盘的最小实例文件（用于 `resources\game\minecraft\instances\` 的首次生成）。
 pub fn example_instance(id: &str) -> InstanceSpec {
     InstanceSpec {
         schema: SCHEMA,
@@ -1691,7 +1694,11 @@ mod tests {
         let mut cfg = Config::default();
         cfg.game_root = None;
         let p = Paths::resolve(&cfg).expect("exe 目录应当可推导");
-        assert!(p.root.ends_with("games"), "默认应当是 exe 旁边的 games：{:?}", p.root);
+        assert!(
+            p.root.ends_with(Path::new("resources").join("game").join("minecraft")),
+            "默认应当是安装根下的 resources\\game\\minecraft：{:?}",
+            p.root
+        );
 
         cfg.game_root = Some(PathBuf::from(r"D:\GameData"));
         let p = Paths::resolve(&cfg).expect("绝对路径应当原样");

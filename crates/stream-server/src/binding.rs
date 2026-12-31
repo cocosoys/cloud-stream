@@ -233,11 +233,11 @@ fn epoch() -> u64 {
 }
 
 fn state_path() -> Option<PathBuf> {
-    // 测试与特殊部署可以指到别处；默认跟运行根走，和 `state/backups` 同一棵树。
+    // 测试与特殊部署可以指到别处；默认跟运行根走，和 `resources/state/backups` 同一棵树。
     if let Ok(dir) = std::env::var("CLOUD_STREAM_STATE_DIR") {
         return Some(PathBuf::from(dir).join("binding.json"));
     }
-    crate::run::root().map(|root| root.join("state").join("binding.json"))
+    crate::run::root().map(|root| crate::layout::at(&root, crate::layout::BINDING_FILE))
 }
 
 fn load_from_disk() -> Binding {
@@ -400,6 +400,26 @@ fn normalize(server: &str) -> Result<String, BindError> {
         "{scheme}://{authority}{}",
         rest[authority.len()..].trim_end_matches('/')
     ))
+}
+
+/// 当前绑定是否就是给定的这台服务器（只比较 host:port，忽略 http/https）。
+///
+/// 绑定面收紧后，已绑定同服务器的幂等重试仍允许匿名，用于首次回调同步失败
+/// 后由管理员再次点「绑定」补发令牌；改绑到另一台服务器则不能匿名通过。
+pub fn is_bound_to(server: &str) -> bool {
+    let Some(owner) = state().lock().ok().and_then(|guard| {
+        if guard.state == BindState::Bound {
+            guard.server.clone()
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    match (authority_key(&owner), authority_key(server)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// 云机自己的可连地址（报给游戏服，用来反查/回调）。
@@ -657,16 +677,13 @@ fn record_error(err: Option<String>) {
     }
 }
 
-/// 找配置文件：优先启动时用的那一份，其次运行根下的 `stream-config.toml`。
+/// 找配置文件：优先环境变量指定的那一份，其次新布局下的
+/// `resources\config\stream-config.toml`。
 fn profile_target() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("CLOUD_STREAM_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let root = crate::run::root()?;
-    crate::configfile::resolve(Some(root.as_path())).or_else(|| {
-        let candidate = root.join("stream-config.toml");
-        candidate.exists().then_some(candidate)
-    })
+    crate::configfile::resolve(None)
 }
 
 /// 绑定时把"由服务器基址派生"的键写进配置。

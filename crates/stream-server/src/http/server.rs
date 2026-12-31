@@ -332,49 +332,71 @@ where
     //     秘密；而且页面必须能打开，否则用户连"这机器要口令"都看不到，只能
     //     看到一片空白 —— 那正是本项目花了几轮才消掉的"启动了但没效果"。
     //   * `Status` —— 部署脚本的探活口径，正文只有 `ok` 两个字。
-    //   * `Control{binding/*}` —— 绑定面。它是口令墙之前的引导通道：
-    //     `request` 由游戏服发起（ERP 手里永远没有 `--auth-token`，白名单也
-    //     从不下发它），`bind|unbind` 用云机自己的 `X-Cloud-Key` 兜底，页面
-    //     上的绑定浮层则跑在同一源里、拿不到口令。把这条路关在口令墙后面，
-    //     等于"云机一旦带口令启动就永远绑不上"——端到端跑的时候正是这么炸的。
+    //   * `binding/status` —— 只读绑定状态，页面据此决定显示绑定还是口令入口。
+    //   * `binding/request|bind` —— 绑定引导通道：未绑定时必须可匿名认领；已绑定
+    //     时由 `handle_binding` 只放行“同一台服务器的幂等补同步”，改绑到其他
+    //     服务器仍拒绝（409），不能匿名改绑。
+    //   `binding/unbind` 不在此列：绑定后必须出示绑定令牌或 `X-Cloud-Key`，否则
+    //   匿名请求可以清掉绑定、把整台机器重新打开。
     let binding_surface = matches!(
         &route,
         Route::Control { action } if action.starts_with("binding/")
     );
-    let grant = match crate::binding::gate(&cfg) {
-        Some(gate) if !(matches!(route, Route::Static(_) | Route::Status) || binding_surface) => {
-            match gate.check_request(&headers, path) {
-                Some(grant) => Some(grant),
-                None => {
-                    // `WWW-Authenticate` 必须带 `Bearer realm="Selkies"`：前端的
-                    // `auth-guard.js` 按这个前缀区分"令牌不匹配"（重载也没用，
-                    // 所以不重载）和"Basic 墙"（重载才能重新登录）。少了它，
-                    // 输错口令的页面会每 30 秒自刷一次且永远好不了。
-                    let challenge =
-                        format!("Bearer realm=\"{}\"", crate::security::token::REALM);
-                    crate::http::write_http_with(
-                        &mut stream,
-                        401,
-                        "Unauthorized",
-                        "text/plain; charset=utf-8",
-                        b"401 Unauthorized: this server requires a token; append ?token=<token> to the page URL\n",
-                        &[("WWW-Authenticate", challenge.as_str())],
-                    )
-                    .await?;
-                    return Ok(());
-                }
+    let binding_status = matches!(
+        &route,
+        Route::Control { action } if action == "binding/status"
+    );
+    let binding_bind = matches!(
+        &route,
+        Route::Control { action }
+            if action == "binding/request" || action == "binding/bind"
+    );
+    let gate = crate::binding::gate(&cfg);
+    let request_grant = gate
+        .as_ref()
+        .and_then(|gate| gate.check_request(&headers, path));
+    let request_auth = crate::http::RequestAuth {
+        gate_present: gate.is_some(),
+        token_ok: request_grant.is_some(),
+    };
+    let gate_exempt = matches!(route, Route::Static(_) | Route::Status)
+        || binding_status
+        || binding_bind;
+    let grant = if gate_exempt {
+        // `binding/request|bind` 如果出示了有效令牌，就把身份带给策略；否则
+        // 保持匿名，让 handler 按“同服务器幂等 / 不同服务器 409”裁决。
+        if binding_bind { request_grant } else { None }
+    } else {
+        match (&gate, request_grant) {
+            (Some(_), Some(grant)) => Some(grant),
+            (Some(_), None) => {
+                // `WWW-Authenticate` 必须带 `Bearer realm="Selkies"`：前端的
+                // `auth-guard.js` 按这个前缀区分"令牌不匹配"（重载也没用，
+                // 所以不重载）和"Basic 墙"（重载才能重新登录）。少了它，
+                // 输错口令的页面会每 30 秒自刷一次且永远好不了。
+                let challenge =
+                    format!("Bearer realm=\"{}\"", crate::security::token::REALM);
+                crate::http::write_http_with(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "text/plain; charset=utf-8",
+                    b"401 Unauthorized: this server requires a token; append ?token=<token> to the page URL\n",
+                    &[("WWW-Authenticate", challenge.as_str())],
+                )
+                .await?;
+                return Ok(());
             }
+            (None, _) => None,
         }
-        _ => None,
     };
 
     // #110: 身份里现在带着租户与角色 —— 策略与 `/api/v1/health` 的过滤都从
     // 这里取判据，而不是从"有没有出示令牌"反推。
     let principal = crate::security::token::principal(peer, grant.clone());
-    // 绑定面同样绕开策略表：它必须在"没有任何身份"时也能走 —— 游戏服的
-    // `request` 与页面浮层的 `status/bind` 都是匿名调用，`unbind` 自带
-    // `X-Cloud-Key`。策略表里 `Control` 面是给"已认领机器"的运维动作准备的，
-    // 拿它挡引导通道只会把绑定永远锁死。
+    // 绑定面绕开策略表：它必须在"没有任何身份"时也能走 —— 未绑定机器的
+    // `request` 与页面浮层的 `status/bind` 都是匿名调用，已绑定同服务器的
+    // 幂等补同步也依赖匿名通道；实际鉴权在 `handle_binding` 中按动作执行。
     if !binding_surface && !crate::security::allow(surface_of(&route), &principal) {
         write_http(
             &mut stream,
@@ -502,6 +524,7 @@ where
                 &pipelines,
                 &cfg,
                 host.as_ref(),
+                request_auth,
             )
             .await;
             return Ok(());
@@ -734,6 +757,7 @@ where
                 &pipelines,
                 &cfg,
                 host.as_ref(),
+                request_auth,
             )
             .await?;
             return Ok(());

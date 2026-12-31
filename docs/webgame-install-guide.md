@@ -200,7 +200,7 @@ Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
    Unblock-File .\cloud-stream-setup.exe
    ```
 3. 双击，按向导走：选安装目录（默认 `C:\Program Files\cloud-stream`）→ 安装 → 完成后自动执行系统集成（会自己弹一次 UAC）。
-4. 装完后 `C:\Program Files\cloud-stream\stream-setting.exe` 就是本地工具箱（查状态 / 安装修复 / 改配置 / 诊断 / 卸载）。
+4. 装完后不再提供 `stream-setting.exe` 图形工具箱：维护统一走 `cloud-session-agent` 承载的**网页维护中心**——浏览器打开 `http://<云机IP>:8090/admin`（配置 TLS 后为 `https://`），或在 ERP「网页游戏 → 云机 → 更多操作 → 网页维护」中直接操作。首次访问未绑定且未配置 `auth_token` 时开放；绑定或配置令牌后需 `?token=<令牌>`（随后自动换 Cookie）。`stream-setting.exe` 仅保留在安装根供卸载与内部 `--service` 命令调用。
 
 **B. 便携单文件 `stream-setting.exe`**（单文件约 9 MB，整个运行包嵌在里面）
 

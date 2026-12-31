@@ -101,6 +101,14 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPCOMMENTS" Value="卸载会连同配置与证书一起删掉（和向导版一致）。" />
 
+    <!-- 旧布局（根目录 stream-config.toml）不支持迁移，要求先卸载旧版再安装。 -->
+    <Property Id="LEGACY_LAYOUT">
+      <DirectorySearch Id="LegacyRootSearch" Path="[INSTALLDIR]" Depth="0">
+        <FileSearch Id="LegacyConfigSearch" Name="stream-config.toml" />
+      </DirectorySearch>
+    </Property>
+    <Condition Message="检测到旧版 cloud-stream 目录布局。当前版本使用 resources\ 资源目录且不支持旧安装迁移，请先卸载旧版本，再重新安装。">NOT LEGACY_LAYOUT</Condition>
+
     <!--
       "应用和功能"里那个图标。不写这一条时 Windows Installer 会去
       UninstallString 指的 msiexec.exe 上取图标 —— 用户看到的是 Windows 的
@@ -131,8 +139,28 @@
           语义混起来会让批处理把文件铺到 D:\Tools\cloud-stream\cloud-stream。
         -->
         <Directory Id="INSTALLDIR" Name="cloud-stream">
-          <Directory Id="WEBFILES" Name="selkies-web" />
-          <Directory Id="LOGDIR" Name="logs" />
+          <Directory Id="RESOURCES" Name="resources">
+            <Directory Id="CONFIGDIR" Name="config" />
+            <Directory Id="WEBDIR" Name="web">
+              <Directory Id="WEBFILES" Name="selkies-web" />
+            </Directory>
+            <Directory Id="AGENTDIR" Name="agent" />
+            <Directory Id="GAMEDIR" Name="game">
+              <Directory Id="GAMEMC" Name="minecraft">
+                <Directory Id="GAMECLIENTS" Name="clients" />
+                <Directory Id="GAMEINSTANCES" Name="instances" />
+                <Directory Id="GAMERUNTIME" Name="runtime" />
+                <Directory Id="GAMEJAVA" Name="java" />
+              </Directory>
+            </Directory>
+            <Directory Id="STATEDIR" Name="state">
+              <Directory Id="STATEBACKUPS" Name="backups" />
+              <Directory Id="STATEUPGRADE" Name="upgrade" />
+              <Directory Id="STATESCRIPTS" Name="scripts" />
+            </Directory>
+            <Directory Id="LOGDIR" Name="logs" />
+            <Directory Id="DIAGDIR" Name="diagnostics" />
+          </Directory>
         </Directory>
       </Directory>
     </Directory>
@@ -170,8 +198,12 @@
       它换成包里的默认值 —— 那就是"修一下"顺手把用户调好的分辨率、口令换掉。
       证书/私钥已改为首次启动本机生成，不再由安装包覆盖。
     -->
-    <Component Id="Config" Guid="{8F9F9CD8-A72B-4511-8297-96B749462888}" Directory="INSTALLDIR" Win64="yes" NeverOverwrite="yes">
-      <File Id="StreamConfig" Source="$(var.BundleDir)\stream-config.toml" KeyPath="yes" />
+    <Component Id="Config" Guid="{8F9F9CD8-A72B-4511-8297-96B749462888}" Directory="CONFIGDIR" Win64="yes" NeverOverwrite="yes">
+      <File Id="StreamConfig" Source="$(var.BundleDir)\resources\config\stream-config.toml" KeyPath="yes" />
+    </Component>
+
+    <Component Id="Agent" Guid="{0B4C0A2E-7D1F-4E8A-9B6D-2F5A8C3E1D77}" Directory="INSTALLDIR" Win64="yes">
+      <File Id="AgentExe" Source="$(var.BundleDir)\cloud-session-agent.exe" KeyPath="yes" Vital="yes" />
     </Component>
 
     <!--
@@ -202,8 +234,8 @@
       <File Id="ReadmeTxt" Source="$(var.BundleDir)\README.txt" KeyPath="yes" />
     </Component>
 
-    <Component Id="Manifest" Guid="{5341A475-E309-4D88-A3D2-EE21632E6336}" Directory="INSTALLDIR" Win64="yes">
-      <File Id="ManifestJson" Source="$(var.BundleDir)\manifest.json" KeyPath="yes" />
+    <Component Id="Manifest" Guid="{5341A475-E309-4D88-A3D2-EE21632E6336}" Directory="RESOURCES" Win64="yes">
+      <File Id="ManifestJson" Source="$(var.BundleDir)\resources\manifest.json" KeyPath="yes" />
     </Component>
 
     <!--
@@ -259,6 +291,7 @@
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="ViGEm" />
       <ComponentRef Id="Console" />
+      <ComponentRef Id="Agent" />
       <ComponentRef Id="Config" />
       <ComponentRef Id="Crt" />
       <ComponentRef Id="Readme" />

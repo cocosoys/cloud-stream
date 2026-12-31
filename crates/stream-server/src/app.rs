@@ -23,7 +23,7 @@ use crate::{config, configfile, dispatch, game, http, kiosk, pipeline, platform,
 /// （hbb_common init_log:455 的写法）。
 const LOG_FILTER: &str = "info,rustls=warn,tungstenite=warn,webrtc-sctp=warn,webrtc=warn,webrtc_ice::agent::agent_internal=error,webrtc::peer_connection=error";
 
-/// 初始化 flexi_logger。Stage1 写到工作目录下的 `logs\stream-server.log`；
+/// 初始化 flexi_logger。默认写到 `resources\logs\stream-server.log`；
 /// 轮转/保龄/大小清理按 design 9.2 #5 推到 stage4。返回的 handle 挂在任务
 /// 局部根上，使其生命周期覆盖整个进程。
 fn init_logger(

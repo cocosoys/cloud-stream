@@ -40,6 +40,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::configfile;
+use crate::layout;
 use crate::dispatch::hostui::{self, ACCEL_SWITCH, ACCEL_T1, ACCEL_T2};
 
 /// 输出文件名。与旧脚本一致：回传流程、文档、口头说法都不用改。
@@ -87,11 +88,15 @@ pub fn run() -> i32 {
     let for_file = crlf(&text);
 
     let mut wrote: Vec<PathBuf> = Vec::new();
-    let primary = root.join(FACTS_FILE);
+    let primary = layout::at(&root, layout::FACTS_FILE);
+    let facts_dir = primary.parent().map(Path::to_path_buf);
+    if let Some(dir) = facts_dir.as_deref() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     match std::fs::write(&primary, for_file.as_bytes()) {
-        Ok(()) => wrote.push(primary),
+        Ok(()) => wrote.push(primary.clone()),
         // 只读目录、被杀软锁住都会走到这里。不 panic：正文还能从 stdout 出去。
-        Err(err) => eprintln!("--diagnose：写不进 {}（{err}）", root.join(FACTS_FILE).display()),
+        Err(err) => eprintln!("--diagnose：写不进 {}（{err}）", primary.display()),
     }
     if let Some(desktop) = desktop_dir() {
         let copy = desktop.join(FACTS_FILE);
@@ -206,10 +211,11 @@ fn section_account(out: &mut String) {
 /// 于是一份"体检报告"自己先坏了两行。
 const EXPECTED: &[&str] = &[
     "stream-server.exe",
+    "cloud-session-agent.exe",
     "ViGEmClient.dll",
     "vcruntime140.dll",
     "stream-setting.exe",
-    "stream-config.toml",
+    layout::CONFIG_FILE,
 ];
 
 fn section_bundle(out: &mut String, root: &Path) {
@@ -244,11 +250,15 @@ fn section_bundle(out: &mut String, root: &Path) {
         let _ = writeln!(out, "{} {name}", mark(root.join(name).is_file()));
     }
     // 前端根单独判：它是目录，而且"少了它"的表现是页面 404 而不是起不来。
-    let index = root.join("selkies-web").join("index.html");
-    let _ = writeln!(out, "{} selkies-web\\index.html", mark(index.is_file()));
+    let index = layout::at(root, layout::WEB_DIST_DIR).join("index.html");
+    let _ = writeln!(out, "{} resources\\web\\selkies-web\\index.html", mark(index.is_file()));
     // 证书是可选的：没有就是明文 HTTP（剪贴板同步不可用），不算错。
-    let cert = root.join("cert.pem");
-    let _ = writeln!(out, "{} cert.pem（没有 = 明文 HTTP，剪贴板同步关闭）", mark(cert.is_file()));
+    let cert = layout::at(root, layout::CERT_FILE);
+    let _ = writeln!(
+        out,
+        "{} resources\\config\\cert.pem（没有 = 明文 HTTP，剪贴板同步关闭）",
+        mark(cert.is_file())
+    );
     let _ = writeln!(out);
     let _ = writeln!(out, "-- exe size（被截断的拷贝是经典坏解压）--");
     match std::fs::metadata(root.join("stream-server.exe")) {
@@ -377,14 +387,8 @@ fn section_runtime(out: &mut String, root: &Path) {
 /// 不解析命令行：诊断跑的时候没有命令行可依，服务是任务拉起来的。配置是
 /// "这台机器的常态"，也就是唯一稳定的答案。
 fn effective_port(root: &Path) -> u16 {
-    // 两个名字都认：整包分发是 `stream-config.toml`，开发机 / 手工部署是
-    // `config.toml`。`resolve` 也是这个顺序，这里不调用它是因为要按 root
-    // 找而不是按 exe 目录找（诊断可能在解开的包里跑）。
-    for name in [configfile::BUNDLE_CONFIG, "config.toml"] {
-        let path = root.join(name);
-        if !path.is_file() {
-            continue;
-        }
+    let path = layout::at(root, layout::CONFIG_FILE);
+    if path.is_file() {
         if let Some(port) = configfile::load(&path).ok().and_then(|file| file.port) {
             return port;
         }
@@ -398,9 +402,9 @@ fn effective_port(root: &Path) -> u16 {
 
 fn section_logs(out: &mut String, root: &Path) {
     let _ = writeln!(out, "==== 6. logs (tail {LOG_TAIL} each) ====");
-    let watchdog = root.join("logs").join(WATCHDOG_LOG);
+    let watchdog = layout::at(root, layout::WATCHDOG_LOG);
     if watchdog.is_file() {
-        let _ = writeln!(out, "-- logs\\watchdog.log --");
+        let _ = writeln!(out, "-- resources\\logs\\watchdog.log --");
         out.push_str(&tail(&watchdog, LOG_TAIL));
     } else {
         let _ = writeln!(
@@ -409,9 +413,9 @@ fn section_logs(out: &mut String, root: &Path) {
         );
     }
     let _ = writeln!(out);
-    let server = root.join("logs").join(SERVER_LOG);
+    let server = layout::at(root, layout::SERVER_LOG);
     if server.is_file() {
-        let _ = writeln!(out, "-- logs\\stream-server.log --");
+        let _ = writeln!(out, "-- resources\\logs\\stream-server.log --");
         out.push_str(&tail(&server, LOG_TAIL));
     } else {
         let _ = writeln!(
@@ -552,7 +556,7 @@ fn section_inbound(out: &mut String, root: &Path) {
     // 启动期自检的结论行。这是"服务自己怎么看"与"外面怎么看"之间最短的一条
     // 线索：它在每次启动时写一行，成功失败都有。
     let _ = writeln!(out, "-- 启动自检结论（watchdog.log 里的 PREFLIGHT）--");
-    let watchdog = root.join("logs").join(WATCHDOG_LOG);
+    let watchdog = layout::at(root, layout::WATCHDOG_LOG);
     match std::fs::read(&watchdog) {
         Ok(bytes) => {
             let text = decode(&bytes);
@@ -631,16 +635,11 @@ fn gain_text(dpi: u32) -> String {
 
 /// 配置里 `pointer_recenter`（B 的边缘重定位）的值。`None` = 没有配置文件。
 fn configured_recenter(root: &Path) -> Option<bool> {
-    for name in [configfile::BUNDLE_CONFIG, "config.toml"] {
-        let path = root.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        if let Ok(file) = configfile::load(&path) {
-            return Some(file.pointer_recenter.unwrap_or(false));
-        }
+    let path = layout::at(root, layout::CONFIG_FILE);
+    if !path.is_file() {
+        return None;
     }
-    None
+    configfile::load(&path).ok().map(|file| file.pointer_recenter.unwrap_or(false))
 }
 
 /// `HKCU\Control Panel\Mouse` 里持久化的加速三元组。
@@ -936,7 +935,7 @@ fn section_pointer(out: &mut String, root: &Path) {
         out,
         "-- 最近一次钉住的结果（{SERVER_LOG}，最后 6 条）--"
     );
-    let log = root.join("logs").join(SERVER_LOG);
+    let log = layout::at(root, layout::SERVER_LOG);
     let hits = last_matching(&log, &["host pointer"], 6);
     if hits.is_empty() {
         let _ = writeln!(
@@ -1154,8 +1153,13 @@ mod tests {
     #[test]
     fn port_comes_from_the_config_file() {
         let dir = std::env::temp_dir().join(format!("cs-diag-port-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(configfile::BUNDLE_CONFIG), "port = 9443\n").unwrap();
+        let cfg_dir = layout::at(&dir, layout::CONFIG_DIR);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            layout::at(&dir, layout::CONFIG_FILE),
+            "port = 9443\n",
+        )
+        .unwrap();
         assert_eq!(effective_port(&dir), 9443);
         // 没有配置文件时退回默认值，不是报错：诊断要能在"包都缺了"的机器上跑。
         let empty = dir.join("empty");
@@ -1302,11 +1306,11 @@ mod tests {
     #[test]
     fn recenter_flag_comes_from_the_config_file() {
         let dir = std::env::temp_dir().join(format!("cs-diag-recenter-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(layout::at(&dir, layout::CONFIG_DIR)).unwrap();
         assert_eq!(configured_recenter(&dir), None, "没有配置文件");
-        std::fs::write(dir.join(configfile::BUNDLE_CONFIG), "pointer_recenter = true\n").unwrap();
+        std::fs::write(layout::at(&dir, layout::CONFIG_FILE), "pointer_recenter = true\n").unwrap();
         assert_eq!(configured_recenter(&dir), Some(true));
-        std::fs::write(dir.join(configfile::BUNDLE_CONFIG), "port = 9000\n").unwrap();
+        std::fs::write(layout::at(&dir, layout::CONFIG_FILE), "port = 9000\n").unwrap();
         assert_eq!(
             configured_recenter(&dir),
             Some(false),

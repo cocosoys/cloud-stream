@@ -24,8 +24,8 @@
 //! ```text
 //! update\
 //!   stream-server.exe
-//!   start-stream.cmd
-//!   selkies-web\...
+//!   resources\config\stream-config.toml
+//!   resources\web\selkies-web\...
 //! ```
 //!
 //! 默认位置是 exe 旁边的 `update\`，也可以用 `--update-from` 指到别处。
@@ -88,22 +88,17 @@ pub fn default_source_dir(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join("update"))
 }
 
-/// 更新包里这两类目录永远不参与覆盖。
+/// 更新包里这两类目录永远不参与覆盖（相对运行根）。
 ///
-/// `state`：快照就住在里面，把包里的空目录盖上去等于抹掉全部回退历史。
-/// `logs`：目标机的日志是这台机器的运行记录，不是包的内容。
-const PROTECTED_DIRS: &[&str] = &["state", "logs"];
+/// `resources/state`：快照就住在里面，把包里的空目录盖上去等于抹掉全部回退历史。
+/// `resources/logs`：目标机的日志是这台机器的运行记录，不是包的内容。
+const PROTECTED_DIRS: &[&str] = &[crate::layout::STATE_DIR, crate::layout::LOGS_DIR];
 
-/// 只属于这台机器的文件。包里有同名的也不覆盖（除非显式要求）。
-///
-/// 判断只在运行根这一层做（`path` 里没有分隔符）：这几个名字出现在子目录里
-/// 时不属于"这台机器的身份"，而属于前端资源的一部分。
+/// 只属于这台机器的文件（相对运行根）。包里有同名的也不覆盖（除非显式要求）。
 const IDENTITY_FILES: &[&str] = &[
-    "stream-config.toml",
-    "config.toml",
-    "auth-token.txt",
-    "cert.pem",
-    "cert.key",
+    crate::layout::CONFIG_FILE,
+    crate::layout::CERT_FILE,
+    crate::layout::KEY_FILE,
 ];
 
 /// 每次 apply 之前自动留的那一份的标签。不带 `pre-` 以外的含义，但默认的回滚
@@ -332,12 +327,10 @@ pub fn probe(exe: &Path) -> Result<Probe, String> {
 
 /// 这个名字是不是"这台机器是谁"。
 fn is_identity(rel: &str) -> bool {
-    if rel.contains('/') {
-        return false;
-    }
+    let normalized = rel.replace('\\', "/");
     IDENTITY_FILES
         .iter()
-        .any(|name| rel.eq_ignore_ascii_case(name))
+        .any(|name| normalized.eq_ignore_ascii_case(name))
 }
 
 /// 比对包与运行目录，得出每个文件该做什么。**只读**，不写任何东西。

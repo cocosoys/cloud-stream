@@ -36,6 +36,18 @@ pub mod ws_media;
 pub use server::serve;
 pub use health::HealthProbe;
 
+/// 进入 `handle_control` 的请求鉴权摘要。
+///
+/// 绑定面（`binding/request|bind`）需要在读取 body 后按目标服务器判断是否
+/// 属于“已绑定同服务器幂等补同步”，所以不能在 `server.rs` 的口令墙前统一
+/// 挡掉；这里把“是否存在有效令牌门禁 / 本次请求是否出示了正确令牌”传给
+/// handler 自己裁决。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestAuth {
+    pub gate_present: bool,
+    pub token_ok: bool,
+}
+
 use std::path::PathBuf;
 
 /// Look up a request header value case-insensitively (shared by the HTTP

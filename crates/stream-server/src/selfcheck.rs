@@ -214,12 +214,14 @@ fn run(argv: &[String]) -> i32 {
             .then(|| {
                 format!(
                     "或者让服务自己推：POST /api/v1/control/game/instance/bootstrap \
-                     （会从 clients\\ 的目录事实生成 instances\\{id}.json）"
+                     （会从 {} 的目录事实生成 {}）",
+                    paths.clients().display(),
+                    paths.instances().join(format!("{id}.json")).display()
                 )
             })
             .unwrap_or_else(|| {
                 format!(
-                    "clients\\ 下还没有客户端：先用 ERP 下发客户端，再来做自举（{}）",
+                    "客户端目录下还没有客户端：先用 ERP 下发客户端，再来做自举（{}）",
                     paths.clients().display()
                 )
             });
@@ -234,9 +236,9 @@ fn run(argv: &[String]) -> i32 {
                     err,
                     format!(
                         "谁该补：把 {} 放好（至少要有 game.version / client_dir / saves_dir），\
-                         或者在 stream-config.toml 里把 game_instance 写成这台机器真正要用的实例名。",
+                         或者在 resources\\config\\stream-config.toml 里把 game_instance 写成这台机器真正要用的实例名。",
                         file.map(|p| p.display().to_string())
-                            .unwrap_or_else(|_| format!("instances\\{id}.json"))
+                            .unwrap_or_else(|_| paths.instances().join(format!("{id}.json")).display().to_string())
                     ),
                     bootstrap_hint,
                 ],
@@ -257,8 +259,14 @@ fn run(argv: &[String]) -> i32 {
 
     // ---------------------------------------------------------------- TLS
     if let Some(root) = &root {
-        let cert = cfg.tls_cert.as_ref().map(|p| abs(root, p));
-        let key = cfg.tls_key.as_ref().map(|p| abs(root, p));
+        let cert = Some(match cfg.tls_cert.as_deref() {
+            Some(p) => abs(root, p),
+            None => crate::layout::at(root, crate::layout::CERT_FILE),
+        });
+        let key = Some(match cfg.tls_key.as_deref() {
+            Some(p) => abs(root, p),
+            None => crate::layout::at(root, crate::layout::KEY_FILE),
+        });
         let has = |o: &Option<PathBuf>| o.as_ref().map(|p| p.is_file()).unwrap_or(false);
         match (has(&cert), has(&key)) {
             (true, true) => sheet.pass("TLS 证书与私钥都在", vec![]),
@@ -270,7 +278,7 @@ fn run(argv: &[String]) -> i32 {
                 format!("TLS 只放了一半（证书 {}，私钥 {}）", yes(c), yes(k)),
                 vec![
                     "现象：stream-server 判 https，agent 判 http（或反之）—— 两端口径分叉，探针时好时坏。".to_owned(),
-                    "谁该补：管理员 —— cert.pem 与 key.pem 必须成对，或两个都不放。".to_owned(),
+                    "谁该补：管理员 —— resources\\config\\cert.pem 与 key.pem 必须成对，或两个都不放。".to_owned(),
                 ],
             ),
         }
@@ -307,7 +315,7 @@ fn run(argv: &[String]) -> i32 {
             format!("本机 :{} 没有应答", cfg.port),
             vec![
                 "现象：ERP 的云机探针、WebGame 的 /cloud 入口全部连不上。".to_owned(),
-                "谁该补：先看 logs\\watchdog.log；刚重启的话重跑一次本命令再判。".to_owned(),
+                "谁该补：先看 resources\\logs\\watchdog.log；刚重启的话重跑一次本命令再判。".to_owned(),
             ],
         );
     }
@@ -326,7 +334,7 @@ fn run(argv: &[String]) -> i32 {
             // 该起来还是得起"——两件事分开说，免得把端口问题误判成配置问题。
             notes.push(
                 "注意：游戏实例那一项也没过，两项都要修；从 S4 起 agent 不会再因为缺实例\
-                 退出，所以这里的没应答是真问题（看 logs\\agent.log 最后一行）。"
+                 退出，所以这里的没应答是真问题（看 resources\\logs\\agent.log 最后一行）。"
                     .to_owned(),
             );
         }

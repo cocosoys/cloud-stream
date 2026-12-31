@@ -148,7 +148,7 @@ $RemoteRoot = Join-Path $RemoteBase 'stream'
 $RemoteDeploy = Join-Path $RemoteBase 'deploy'
 $RemoteTask = 'MCStreamSrv'
 $RemoteExe = "$RemoteRoot\stream-server.exe"
-$RemoteLog = "$RemoteRoot\logs\stream-server.log"
+$RemoteLog = "$RemoteRoot\resources\logs\stream-server.log"
 # 上机文件：跟着每次部署走。
 #
 # 这个列表从 12 项一路掉到 3 项，掉掉的每一批都不是"把脚本翻译成 Rust"，而是
@@ -232,7 +232,7 @@ $RemoteScript = Join-Path $PSScriptRoot 'deploy-remote.ps1'
 $OutputDir = Join-Path $RepoRoot 'target\output'
 $BundleDir = Join-Path $OutputDir 'cloud-stream'
 $BundleZip = Join-Path $OutputDir 'cloud-stream.zip'
-$BundleManifest = Join-Path $BundleDir 'manifest.json'
+$BundleManifest = Join-Path $BundleDir 'resources\manifest.json'
 $BundleReadme = Join-Path $BundleDir 'README.txt'
 
 # 构建端备份：成功部署后把「这次真正发上去的产物」覆盖到这里，失败或 -Rollback
@@ -619,7 +619,21 @@ function New-DeployBundle {
     # 每次重建而不是增量覆盖：上一个包里的残留文件（改名后的 chunk、删掉的
     # 资源）留在目录里，拷到新机器就是一个"看起来正常、实际带着死文件"的根。
     if (Test-Path $BundleDir) { Remove-LocalPath $BundleDir }
-    foreach ($d in @($BundleDir, (Join-Path $BundleDir 'logs'), (Join-Path $BundleDir 'selkies-web'))) {
+    $resourceDirs = @(
+        'resources\config',
+        'resources\web\selkies-web',
+        'resources\agent',
+        'resources\game\minecraft\clients',
+        'resources\game\minecraft\instances',
+        'resources\game\minecraft\runtime',
+        'resources\game\minecraft\java',
+        'resources\state\backups',
+        'resources\state\upgrade',
+        'resources\state\scripts',
+        'resources\logs',
+        'resources\diagnostics'
+    )
+    foreach ($d in @($BundleDir) + ($resourceDirs | ForEach-Object { Join-Path $BundleDir $_ })) {
         New-Item -ItemType Directory -Force -Path $d | Out-Null
     }
 
@@ -627,12 +641,10 @@ function New-DeployBundle {
     $dllPath = Join-Path $BundleDir 'ViGEmClient.dll'
     if (Test-Path $LocalExe) { Copy-Item $LocalExe $exePath -Force }
     if (Test-Path $LocalVigem) { Copy-Item $LocalVigem $dllPath -Force }
-    # agent 放在 tools\agent：和 jdk/tools 同级，安装器 [Files] 递归复制会带上；
-    # FindInstallRoot 从 agent 目录向上找 stream-server.exe，正好落在运行根。
-    $agentDir = Join-Path $BundleDir 'tools\agent'
-    New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+    # agent 位于安装根，与 stream-server.exe 同级；新布局不做旧目录回退。
+    $agentExe = Join-Path $BundleDir 'cloud-session-agent.exe'
     if (Test-Path $LocalAgent) {
-        Copy-Item $LocalAgent (Join-Path $agentDir 'cloud-session-agent.exe') -Force
+        Copy-Item $LocalAgent $agentExe -Force
     } elseif (-not $SkipBackend) {
         throw "没有 $LocalAgent，先构建 cloud-session-agent（去掉 -SkipBackend）"
     } else {
@@ -648,7 +660,7 @@ function New-DeployBundle {
         Write-Note '找不到 vcruntime140.dll：缺 VC++ 运行库的机器上双击会毫无反应（在装了 VS 的机器上构建，或放一份到 toolchain\）'
     }
     foreach ($name in $LauncherNames) {
-        Copy-Item (Join-Path $PSScriptRoot $name) (Join-Path $BundleDir $name) -Force
+        Copy-Item (Join-Path $PSScriptRoot $name) (Join-Path (Join-Path $BundleDir 'resources\config') $name) -Force
     }
     # 控制台不在这里拷进包里 —— 它是**产物目录的兄弟**，不是包里的一员。
     # 打包的最后一步会用 `--features embed` 把它编成"自带这个包"的单文件
@@ -660,19 +672,20 @@ function New-DeployBundle {
     # 由启动上报把指纹交给 WebGame 做 per-device pin。只有 -EmbedCert 时才复刻旧证书。
     $cert = if ($EmbedCert) { Resolve-CertPair } else { $null }
     if ($cert) {
-        Copy-Item $cert.Cert (Join-Path $BundleDir 'cert.pem') -Force
-        Copy-Item $cert.Key (Join-Path $BundleDir 'key.pem') -Force
+        Copy-Item $cert.Cert (Join-Path $BundleDir 'resources\config\cert.pem') -Force
+        Copy-Item $cert.Key (Join-Path $BundleDir 'resources\config\key.pem') -Force
     }
 
     # 前端直接拷 dist：zip 是同一个 dist 的快照，解开再拷只是多一次压缩/解压。
-    Copy-Item -Path (Join-Path $webSrc '*') -Destination (Join-Path $BundleDir 'selkies-web') -Recurse -Force
-    if (-not (Test-Path (Join-Path $BundleDir 'selkies-web\assets'))) {
+    $bundleWeb = Join-Path $BundleDir 'resources\web\selkies-web'
+    Copy-Item -Path (Join-Path $webSrc '*') -Destination $bundleWeb -Recurse -Force
+    if (-not (Test-Path (Join-Path $bundleWeb 'assets'))) {
         throw '打包出来的 selkies-web 没有 assets\：dist 是不是空的？'
     }
 
     Write-BundleReadme $BundleReadme ([bool]$cert)
 
-    $web = Get-ChildItem (Join-Path $BundleDir 'selkies-web') -Recurse -File
+    $web = Get-ChildItem $bundleWeb -Recurse -File
     $webBytes = ($web | Measure-Object Length -Sum).Sum
     if (-not $webBytes) { $webBytes = 0 }
     $commit = $(try { (& git -C $RepoRoot rev-parse --short HEAD 2>$null) } catch { $null })
@@ -683,7 +696,7 @@ function New-DeployBundle {
 
     $manifest = [ordered]@{
         bundle   = 'cloud-stream'
-        layout   = 'this directory IS the runtime root; all scripts self-locate'
+        layout   = 'root exe/dll; all resources under resources\<config|web|agent|game|state|logs|diagnostics>'
         built_at = (Get-Date).ToString('o')
         commit   = $commit
         dirty    = $dirty
@@ -693,8 +706,7 @@ function New-DeployBundle {
         dll      = $(if (Test-Path $dllPath) {
                 [ordered]@{ bytes = (Get-Item $dllPath).Length; md5 = (Get-Md5 $dllPath) }
             } else { $null })
-        agent    = $(if (Test-Path (Join-Path $agentDir 'cloud-session-agent.exe')) {
-                $agentExe = Join-Path $agentDir 'cloud-session-agent.exe'
+        agent    = $(if (Test-Path $agentExe) {
                 [ordered]@{ bytes = (Get-Item $agentExe).Length; md5 = (Get-Md5 $agentExe) }
             } else { $null })
         # app-local 的 VC++ 运行时。`null` = 没带上，那台机器遇到"缺 VC++"
@@ -706,11 +718,11 @@ function New-DeployBundle {
         web      = [ordered]@{
             files     = $web.Count
             bytes     = $webBytes
-            index_md5 = (Get-Md5 (Join-Path $BundleDir 'selkies-web\index.html'))
+            index_md5 = (Get-Md5 (Join-Path $bundleWeb 'index.html'))
             # 手柄映射库的来源。gendb.js 每次成功都写这个文件；老包解开重建时
             # 可能没有 —— 那时为 null，不是错误，只说明这版包答不出"映射库是哪版"。
-            gamepad_db = $(if (Test-Path (Join-Path $BundleDir 'selkies-web\jsdb\.upstream.json')) {
-                    $up = Get-Content (Join-Path $BundleDir 'selkies-web\jsdb\.upstream.json') -Raw |
+            gamepad_db = $(if (Test-Path (Join-Path $bundleWeb 'jsdb\.upstream.json')) {
+                    $up = Get-Content (Join-Path $bundleWeb 'jsdb\.upstream.json') -Raw |
                         ConvertFrom-Json
                     [ordered]@{
                         repo     = $up.repo
@@ -973,7 +985,7 @@ function New-MsiInstaller {
     #                 用 -gg（构建时随机生成）会让同一个文件每次构建换个 GUID，
     #                 升级时 MSI 就认不出"这是同一份文件"。
     #   -var           源文件路径写成 $(var.WebSource)\...，路径不进 .wxs
-    $webSrc = Join-Path $PayloadDir 'selkies-web'
+    $webSrc = Join-Path $PayloadDir 'resources\web\selkies-web'
     if (-not (Test-Path $webSrc)) { throw "MSI 需要 $webSrc，但它不存在" }
     $webWxs = Join-Path $work 'web.wxs'
     Write-Info '收前端树（heat，近两千个文件）'
@@ -1400,7 +1412,7 @@ try {
             }
         }
         $allFiles = Get-ChildItem $BundleDir -Recurse -File
-        $webFiles = Get-ChildItem (Join-Path $BundleDir 'selkies-web') -Recurse -File
+        $webFiles = Get-ChildItem (Join-Path $BundleDir 'resources\web\selkies-web') -Recurse -File
         Write-Ok ("运行根 {0:N1} MB / {1} 文件（前端 {2}）" -f
             (($allFiles | Measure-Object Length -Sum).Sum / 1MB), $allFiles.Count, $webFiles.Count)
         Write-Ok ("压缩包 {0:N1} MB  md5={1}" -f
@@ -1457,12 +1469,12 @@ try {
     }
     # 证书只传到暂存区：被控端已有证书时不覆盖（SAN 里是那台机器的 IP），没有才装。
     foreach ($name in @('cert.pem', 'key.pem')) {
-        $c = Join-Path $BundleDir $name
+        $c = Join-Path $BundleDir "resources\config\$name"
         if ($packaged -and (Test-Path $c)) {
-            Send-File $c "$RemoteDeploy/$name"
+            Send-File $c "$RemoteDeploy\$name"
         }
     }
-    if ($packaged -and (Test-Path (Join-Path $BundleDir 'cert.pem'))) { Write-Ok 'cert.pem / key.pem（仅当被控机缺失时安装）' }
+    if ($packaged -and (Test-Path (Join-Path $BundleDir 'resources\config\cert.pem'))) { Write-Ok 'cert.pem / key.pem（仅当被控机缺失时安装）' }
     Send-File $RemoteScript "$RemoteDeploy/deploy-remote.ps1"
     Write-Ok 'deploy-remote.ps1'
 
