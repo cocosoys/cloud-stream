@@ -3,12 +3,15 @@
 // 复用缓冲里的上一帧 YUV 重复编码, 以维持目标帧率; 拿到新帧后 counter 清零。
 // 不复制静态刷新、DXGI 恢复、QoS、发送与会话逻辑。
 //
-// 用法: bench-capture.exe [seconds] [target_fps] [--codec vp8|vp9] [--tune LIST]
+// 用法: bench-capture.exe [seconds] [target_fps] [--codec vp8|vp9] [--tune LIST] [--poll] [--gdi] [--pipe]
 //   seconds    采样总时长, 默认 20
 //   target_fps 目标帧率(用于 spf 超时与补偿 sleep), 默认 30
 //   --codec    vp8 (默认) 或 vp9
 //   --tune     不传 = #95 调优组; legacy/none = #95 之前的编码参数;
 //              逗号分隔的子集 buf,er,screen,peak;  all = 全开
+//   --poll     抓屏微基准: timeout=0 轮询, 只统计成功拿到新帧的调用耗时
+//   --gdi      强制 GDI 回落采集 (与 DXGI 同参数对比)
+//   --pipe     生产同构双线程: 抓屏线程 + 编码线程, 单槽邮箱
 //
 // #95: 存在这个开关是为了同一份二进制内做 A/B —— 换构建再测会把
 // 「参数变了」和「机器状态变了」混在一起, 而这两件事必须分开。
